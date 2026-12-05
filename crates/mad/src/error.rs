@@ -211,7 +211,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_component_error_propagation() {
         struct FailingComponent;
 
@@ -228,11 +228,12 @@ mod tests {
             }
         }
 
-        let result = Mad::builder()
-            .add(FailingComponent)
-            .cancellation(Some(std::time::Duration::from_millis(100)))
-            .run()
-            .await;
+        let mut mad = Mad::builder();
+        mad.add(FailingComponent)
+            .cancellation(Some(std::time::Duration::from_millis(100)));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(24 * 3600), mad.run())
+            .await
+            .expect("run() did not return within a day of paused time");
 
         assert!(result.is_err());
         let error = result.unwrap_err();

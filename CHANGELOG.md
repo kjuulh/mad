@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A component whose `info()` panics is reported as a component panic and starts
+  shutdown. Before, `run()` could hang (when a later stage was still running) or
+  swallow the panic and return `Ok`.
+
+### Changed
+- Log targets are now module paths under `notmad::` (for example
+  `notmad::runtime::stage`) instead of `notmad`. Prefix filters such as
+  `RUST_LOG=notmad=debug` are unaffected; only an exact match on the target
+  `notmad` changes.
+- The minimum tokio version is 1.49 (was any 1.x).
+- Internal: the shutdown driver was restructured into a supervisor with
+  per-stage phases. No other behaviour changes; characterization tests pin the
+  0.14.0 behaviour.
+
 ## [0.14.0] - 2026-07-07
 
 ### Added
