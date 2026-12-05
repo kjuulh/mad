@@ -4,6 +4,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::MadError;
 
+/// What a [`Component`] says about itself: its name in logs, warnings, errors
+/// and the [`Topology`](crate::Topology). Without a name it displays as
+/// `unknown`.
+///
+/// Usually built from a string:
+///
+/// ```rust
+/// use notmad::ComponentInfo;
+///
+/// let info: ComponentInfo = "orders/http".into();
+/// assert_eq!(info.to_string(), "orders/http");
+/// assert_eq!(ComponentInfo::new().to_string(), "unknown");
+/// ```
 #[derive(Default, Clone)]
 pub struct ComponentInfo {
     pub(crate) name: Option<String>,
@@ -16,11 +29,13 @@ impl Display for ComponentInfo {
 }
 
 impl ComponentInfo {
+    /// An info without a name, the same as [`ComponentInfo::default`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Sets the name, replacing any earlier one.
     pub fn with_name(&mut self, name: impl Into<String>) -> &mut Self {
         self.name = Some(name.into());
         self
@@ -81,7 +96,7 @@ impl From<&str> for ComponentInfo {
 /// }
 /// ```
 pub trait Component: Send + Sync + 'static {
-    /// Returns an optional name for the component.
+    /// The component's name.
     ///
     /// This name is used in logging and error messages to identify
     /// which component is being processed. [`Mad::run`](crate::Mad::run)
@@ -90,7 +105,7 @@ pub trait Component: Send + Sync + 'static {
     ///
     /// # Default
     ///
-    /// Returns `None` if not overridden.
+    /// An info without a name, displayed as `unknown`.
     fn info(&self) -> ComponentInfo {
         ComponentInfo::default()
     }
@@ -139,7 +154,9 @@ pub trait Component: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Any error returned will trigger shutdown of all other components.
+    /// Returning at all, `Ok` or `Err`, starts shutdown of every other
+    /// component. An error is returned from [`Mad::run`](crate::Mad::run),
+    /// together with any others.
     fn run(
         &self,
         cancellation_token: CancellationToken,
@@ -201,12 +218,16 @@ impl<E: Component> AsyncComponent for E {
     }
 }
 
+/// A type-erased, cheaply cloneable handle to a component: what
+/// [`IntoComponent`] produces and what a [`Stage`](crate::Stage) holds. Clones
+/// share the same component.
 #[derive(Clone)]
 pub struct SharedComponent {
     component: Arc<dyn AsyncComponent>,
 }
 
 impl SharedComponent {
+    /// The component's [`Component::info`].
     #[must_use]
     pub fn info(&self) -> ComponentInfo {
         self.component.info_async()

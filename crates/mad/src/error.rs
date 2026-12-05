@@ -13,13 +13,20 @@ pub enum MadError {
     #[error(transparent)]
     Inner(anyhow::Error),
 
-    /// Error that occurred during the run phase of a component.
+    /// A failure notmad reports on a component's behalf: a component or
+    /// pre-stop gate that panicked, or a `setup()`, `close()` or `info()`
+    /// that panicked (`"component setup panicked: …"` and so on).
     #[error(transparent)]
-    RunError { run: anyhow::Error },
+    RunError {
+        /// What failed, with the panic message.
+        run: anyhow::Error,
+    },
 
-    /// Error that occurred during the close phase of a component.
+    /// For components to return from `close()`; notmad itself returns a
+    /// failing `close()`'s own error as-is.
     #[error("component(s) failed during close")]
     CloseError {
+        /// The underlying failure.
         #[source]
         close: anyhow::Error,
     },
@@ -64,25 +71,38 @@ impl AggregateError {
         Self { errors }
     }
 
-    /// Returns a slice of all contained errors.
+    /// Returns a slice of all contained errors, in the order they happened.
     ///
     /// # Example
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// use notmad::{Mad, MadError};
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+    /// let result = Mad::builder()
+    ///     .signals(false)
+    ///     .add_fn(|_| async { Err(anyhow::anyhow!("orders failed").into()) })
+    ///     .run()
+    ///     .await;
+    ///
     /// match result {
-    ///     Err(notmad::MadError::AggregateError(agg)) => {
+    ///     Err(MadError::AggregateError(agg)) => {
     ///         for error in agg.get_errors() {
-    ///             eprintln!("Component error: {}", error);
+    ///             eprintln!("component error: {error}");
     ///         }
+    ///         assert_eq!(agg.get_errors().len(), 1);
     ///     }
-    ///     _ => {}
+    ///     other => panic!("expected an AggregateError, got {other:?}"),
     /// }
+    /// # });
     /// ```
     #[must_use]
     pub fn get_errors(&self) -> &[MadError] {
         &self.errors
     }
 
+    /// Consumes the aggregate and returns its errors, in the order they
+    /// happened.
     #[must_use]
     pub fn take_errors(self) -> Vec<MadError> {
         self.errors

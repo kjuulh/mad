@@ -1,7 +1,7 @@
-//! # MAD - Lifecycle Manager for Rust Applications
+//! # notmad
 //!
-//! A simple lifecycle manager for long-running Rust applications. Run multiple services
-//! concurrently with graceful shutdown handling.
+//! Runs the long-lived parts of a service (servers, consumers, background
+//! workers) side by side, and shuts them down in order, within a time budget.
 //!
 //! ## Quick Start
 //!
@@ -30,13 +30,32 @@
 //! }
 //! ```
 //!
-//! ## Features
+//! ## What it does
 //!
-//! - Run multiple components concurrently
-//! - Graceful shutdown with cancellation tokens
-//! - Optional lifecycle hooks: `setup()`, `run()`, `close()`
-//! - Automatic error aggregation
-//! - SIGTERM and Ctrl+C signal handling
+//! - **Components** ([`Component`], or a closure with [`Mad::add_fn`]) run
+//!   concurrently, each with a cancellation token; any one returning starts
+//!   shutdown. Optional `setup()` and `close()` hooks run before and after.
+//! - **Stages**: each [`Mad::add`] is a stage, and stages drain in the order
+//!   added, each fully before the next. Group components into one stage with
+//!   [`stage`] and [`Stage::and`].
+//! - **Pre-stop gates** ([`Stage::drain_after`], [`Stage::pre_stop`]) keep a
+//!   stage serving while a load balancer deregisters it.
+//! - **Limits**: a grace per stage ([`Mad::cancellation`],
+//!   [`Stage::cancellation`]), a gate timeout ([`Stage::pre_stop_timeout`]) and
+//!   one deadline for the whole shutdown ([`Mad::shutdown_deadline`]). What
+//!   outlives its grace is aborted.
+//! - **Triggers**: SIGTERM and Ctrl-C ([`Mad::signals`]), a token
+//!   ([`Mad::shutdown_on`]) or a future ([`Mad::shutdown_on_future`]),
+//!   observed from before the first `setup()`.
+//! - **Errors** from components, panics in any hook and failed `close()`
+//!   calls are returned from [`Mad::run`] together; `close()` runs on every
+//!   component that was set up, even after one fails, within the deadline.
+//!
+//! The shutdown reference, `docs/shutdown.md` in the
+//! [repository](https://git.kjuulh.io/kjuulh/mad), covers the phases, the
+//! limits and the bounds notmad keeps.
+
+#![warn(missing_docs)]
 
 mod component;
 mod error;

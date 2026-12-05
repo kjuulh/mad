@@ -1,6 +1,6 @@
 # Shutdown reference
 
-How `Mad::run` shuts down, what each limit does, and the bounds it keeps. For how to choose the limits, see [Shutdown timeouts](../README.md#shutdown-timeouts) in the README. The reasoning behind the design is in [decision 0001](decisions/0001-stage-timeouts-and-gate-fix.md), and for startup in [decision 0002](decisions/0002-setup-failure-and-trigger-during-setup.md).
+How `Mad::run` shuts down, what each limit does, and the bounds it keeps. For how to choose the limits, see [Fit shutdown inside a kill deadline](how-to/fit-shutdown-in-a-kill-deadline.md); for nesting, [Run a `Mad` inside another](how-to/nest-a-mad.md). The reasoning behind the design is in [decision 0001](decisions/0001-stage-timeouts-and-gate-fix.md), and for startup in [decision 0002](decisions/0002-setup-failure-and-trigger-during-setup.md).
 
 ## Phases
 
