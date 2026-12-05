@@ -6,6 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-05
+
+### Docs
+- say a nested Mad's 100 ms default grace runs before the parent's
+  nest-a-mad.md gave the parent stage 30 s and the child no cancellation, so
+  on 0.15 the child aborts its components 100 ms after the parent reaches the
+  stage and the parent's 30 s is never used. On 0.14 that was harmless (the
+  components were detached, not stopped), which is why 0.15.0's migration
+  notes missed it. canopy-commands shipped exactly this shape and would have
+  dropped every in-flight command at 100 ms (understory-io/canopy-util-rs#56).
+  
+  The how-to now sets cancellation(None) in the example, states the rule
+  (inherit when the child is one stage without close(); otherwise stage
+  graces plus a shutdown_deadline under the parent's grace), and says a
+  library exposing a nested Mad as a Component ties its users to its notmad
+  minor version. CHANGELOG [Unreleased] gains the missing migration bullet.
+  
+  What does not change: no code or API; the nested example already sets its
+  own stage grace.
+- pin the shutdown reference link to v0.15.0 and date the 0.15.0 release
+  The crate docs linked the repository root, so a reader of the docs.rs
+  page had to find docs/shutdown.md themselves and would land on whatever
+  main holds, not the text that matches the version they read. The link
+  now points at docs/shutdown.md under the v0.15.0 tag. Decision 0001's
+  status note gains the release date and tag.
+  
+  What does not change: any code or public API.
+  
+  Verified rather than reasoned: the tag URL returns 200; cargo doc with
+  -D warnings passes.
+
 ### Docs
 - Migration from 0.14, missing from 0.15.0's notes: a nested `Mad` left at the
   default grace now aborts its components 100 ms after the parent reaches its
