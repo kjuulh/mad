@@ -51,9 +51,10 @@
 //!   calls are returned from [`Mad::run`] together; `close()` runs on every
 //!   component that was set up, even after one fails, within the deadline.
 //!
-//! The shutdown reference, `docs/shutdown.md` in the
-//! [repository](https://git.kjuulh.io/kjuulh/mad), covers the phases, the
-//! limits and the bounds notmad keeps.
+//! The shutdown reference,
+//! [`docs/shutdown.md`](https://git.kjuulh.io/kjuulh/mad/src/tag/v0.15.0/docs/shutdown.md)
+//! in the repository, covers the phases, the limits and the bounds notmad
+//! keeps.
 
 #![warn(missing_docs)]
 

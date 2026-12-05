@@ -1,7 +1,7 @@
 # Decision: bound each shutdown stage, and always run its pre-stop gate
 
 Status: proposed, 2026-12-05. Not accepted until the maintainer decides the open questions Q1–Q10 at the end of this record.
-Released together as 0.15.0; the 0.14.1 split in Q7/Q8 was dropped. A patch release would have reached consumers through `cargo update` with a longer shutdown and no `pre_stop_timeout` to bound it, so the gate fix ships with its opt-out. The 0.14.1 mentions below record the plan as it was decided.
+Released together as 0.15.0 on 2026-12-05 (tag `v0.15.0`); the 0.14.1 split in Q7/Q8 was dropped. A patch release would have reached consumers through `cargo update` with a longer shutdown and no `pre_stop_timeout` to bound it, so the gate fix ships with its opt-out. The 0.14.1 mentions below record the plan as it was decided.
 Applies from notmad 0.15.0. The first step, the no-behaviour-change refactor of the shutdown driver, landed with this record; the reference for the shipped behaviour is [`docs/shutdown.md`](../shutdown.md).
 The repository had no decision-record format of its own, so this uses context / decision / consequences / alternatives. `lib.rs:N` references are to `crates/mad/src/lib.rs` at 0.14.0 (`264ce37`), before the driver moved to `src/runtime/`.
 Evidence: the characterization tests in `crates/mad/tests/characterization.rs` pin the 0.14.0 behaviour described under Context, on paused time with exact durations.
