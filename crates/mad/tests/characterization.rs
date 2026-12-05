@@ -125,9 +125,7 @@ async fn n_hung_stages_take_n_times_grace() {
 // Flipped by "feat(shutdown): bound each stage with its own grace, gate
 // timeout and a total deadline". 0.14 detached the forced task: run() returned
 // Ok while it kept running. An abort is still not an error.
-// The warning naming it is checked in stage_timeouts.rs: a capturing
-// subscriber here would turn on the debug topology log, which calls the
-// panicking info() of a_panicking_info_is_reported_as_a_component_panic.
+// The warning naming it is checked in stage_timeouts.rs.
 #[tokio::test(start_paused = true)]
 async fn forced_component_is_aborted() {
     let clock = Clock::new();
@@ -806,8 +804,12 @@ async fn dropping_run_future_aborts_all_components() {
 
 // Not 0.14 behaviour: there the panicking wrapper was never recorded, so run()
 // either hung or returned Ok. It is now handled like any other component panic.
+// Flipped in the internal-cleanup PR: since (a) a panicking info() was a
+// component panic once the components ran, but the same info() unwound out
+// of run() earlier whenever the debug topology log or setup trace was on.
+// Names are now read once, before setup, and a panic there stops run().
 #[tokio::test(start_paused = true)]
-async fn a_panicking_info_is_reported_as_a_component_panic() {
+async fn a_panicking_info_stops_run_before_anything_is_set_up() {
     struct BadInfo;
     impl Component for BadInfo {
         fn info(&self) -> ComponentInfo {
@@ -819,15 +821,20 @@ async fn a_panicking_info_is_reported_as_a_component_panic() {
     }
     let clock = Clock::new();
     let res = mad_triggered_at(secs(5))
+        .add(probe("first", &clock, Behaviour::DrainsIn(secs(0))))
         .add(stage(BadInfo).and(probe("waits", &clock, Behaviour::DrainsIn(secs(0)))))
         .run_bounded()
         .await;
 
-    assert_eq!(clock.at("waits cancelled"), secs(0));
-    let errors = aggregated(res.unwrap_err());
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(
-        errors[0].starts_with("component panicked: ") && errors[0].contains("info boom"),
-        "{errors:?}"
-    );
+    assert_eq!(clock.names(), Vec::<String>::new());
+    assert_eq!(clock.now(), secs(0));
+    match res.unwrap_err() {
+        MadError::RunError { run } => {
+            assert_eq!(
+                run.to_string(),
+                "component info panicked: info boom (stage 1, member 0)"
+            );
+        }
+        other => panic!("expected RunError, got {other:?}"),
+    }
 }

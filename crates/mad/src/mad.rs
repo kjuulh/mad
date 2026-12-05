@@ -1,3 +1,4 @@
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -390,6 +391,17 @@ impl Mad {
     /// [`Topology::to_json`] emits JSON.
     #[must_use]
     pub fn topology(&self) -> Topology {
+        let names: Vec<String> = self
+            .stages
+            .iter()
+            .flat_map(|s| &s.components)
+            .map(|c| c.info().to_string())
+            .collect();
+        self.topology_named(&names)
+    }
+
+    fn topology_named(&self, names: &[String]) -> Topology {
+        let mut names = names.iter().cloned();
         Topology {
             stages: self
                 .stages
@@ -398,11 +410,7 @@ impl Mad {
                 .map(|(index, stage)| TopologyStage {
                     index,
                     pre_stop: stage.pre_stop.as_ref().map(|p| p.label()),
-                    components: stage
-                        .components
-                        .iter()
-                        .map(|c| c.info().to_string())
-                        .collect(),
+                    components: names.by_ref().take(stage.components.len()).collect(),
                     grace: stage.grace.unwrap_or(self.should_cancel),
                     grace_overridden: stage.grace.is_some(),
                     pre_stop_timeout: stage.pre_stop_timeout,
@@ -460,9 +468,16 @@ impl Mad {
     /// ```
     pub async fn run(&mut self) -> Result<(), MadError> {
         tracing::info!("running mad setup");
-        tracing::debug!("shutdown topology:\n{}", self.topology());
 
-        if self.stages.iter().all(|s| s.components.is_empty()) {
+        let components: Vec<SharedComponent> = self
+            .stages
+            .iter()
+            .flat_map(|s| s.components.iter().cloned())
+            .collect();
+        let names = component_names(&self.stages)?;
+        tracing::debug!("shutdown topology:\n{}", self.topology_named(&names));
+
+        if components.is_empty() {
             tracing::debug!("no components to run");
             tracing::info!("mad is closed down");
             return Ok(());
@@ -477,14 +492,8 @@ impl Mad {
             MadError::Inner(anyhow::anyhow!("install the shutdown signal handlers: {e}"))
         })?;
 
-        let components: Vec<SharedComponent> = self
-            .stages
-            .iter()
-            .flat_map(|s| s.components.iter().cloned())
-            .collect();
-
-        let (run_result, closing, budget, stoppable) =
-            match setup_components(&components, &trigger, self.shutdown_deadline).await {
+        let (run_result, set_up, budget, stoppable) =
+            match setup_components(&components, &names, &trigger, self.shutdown_deadline).await {
                 Startup::Ready => {
                     tracing::debug!("running components");
                     let limits = Limits {
@@ -492,15 +501,15 @@ impl Mad {
                         deadline: self.shutdown_deadline,
                     };
                     let Shutdown { result, close } =
-                        runtime::run(&self.stages, limits, &trigger).await;
-                    (result, &components[..], close, false)
+                        runtime::run(&self.stages, &names, limits, &trigger).await;
+                    (result, components.len(), close, false)
                 }
                 Startup::Stopped {
                     result,
                     set_up,
                     close,
                     stoppable,
-                } => (result, &components[..set_up], close, stoppable),
+                } => (result, set_up, close, stoppable),
             };
         let watchers = if stoppable {
             Some(watchers)
@@ -508,7 +517,13 @@ impl Mad {
             drop(watchers);
             None
         };
-        let close_result = close_components(closing, budget, stoppable.then_some(&trigger)).await;
+        let close_result = close_components(
+            &components[..set_up],
+            &names,
+            budget,
+            stoppable.then_some(&trigger),
+        )
+        .await;
         drop(watchers);
 
         tracing::info!("mad is closed down");
@@ -535,28 +550,57 @@ enum Startup {
     },
 }
 
+/// Every name up front, so no later log line or warning calls a user's
+/// `info()` again: a panicking one would otherwise unwind out of `run()`
+/// whenever that log level is enabled.
+fn component_names(stages: &[Stage]) -> Result<Vec<String>, MadError> {
+    let mut names = Vec::new();
+    for (stage, members) in stages.iter().enumerate() {
+        for (member, comp) in members.components.iter().enumerate() {
+            let name = std::panic::catch_unwind(AssertUnwindSafe(|| comp.info().to_string()))
+                .map_err(|panic| {
+                    let message = runtime::panic::message(panic.as_ref());
+                    tracing::error!(stage, member, "component info() panicked: {message}");
+                    MadError::RunError {
+                        run: anyhow::anyhow!(
+                            "component info panicked: {message} (stage {stage}, member {member})"
+                        ),
+                    }
+                })?;
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 async fn setup_components(
     components: &[SharedComponent],
+    names: &[String],
     trigger: &CancellationToken,
     deadline: Option<Duration>,
 ) -> Startup {
     tracing::debug!("setting up components");
 
-    for (index, comp) in components.iter().enumerate() {
-        tracing::trace!(component = %comp.info(), "mad setting up");
+    for (index, (comp, name)) in components.iter().zip(names).enumerate() {
+        tracing::trace!(component = %name, "mad setting up");
 
         let setup = tokio::select! {
             biased;
             () = trigger.cancelled() => return interrupted(index, deadline),
-            setup = comp.setup() => setup,
+            setup = runtime::panic::caught(comp.setup()) => setup,
         };
-        match setup {
-            Ok(()) | Err(MadError::SetupNotDefined) => {}
-            Err(error) => {
-                tracing::debug!(component = %comp.info(), "setup failed; closing the components already set up");
-                return stopped(Err(error), index, deadline);
+        let error = match setup {
+            Ok(Ok(()) | Err(MadError::SetupNotDefined)) => continue,
+            Ok(Err(error)) => error,
+            Err(message) => {
+                tracing::error!(component = %name, "setup() panicked: {message}");
+                MadError::RunError {
+                    run: anyhow::anyhow!("component setup panicked: {message}"),
+                }
             }
-        }
+        };
+        tracing::debug!(component = %name, "setup failed; closing the components already set up");
+        return stopped(Err(error), index, deadline);
     }
     if trigger.is_cancelled() {
         return interrupted(components.len(), deadline);
@@ -587,17 +631,13 @@ fn stopped(result: Result<(), MadError>, set_up: usize, deadline: Option<Duratio
 
 async fn close_components(
     components: &[SharedComponent],
+    names: &[String],
     budget: CloseBudget,
     stop: Option<&CancellationToken>,
 ) -> Result<(), MadError> {
     tracing::debug!("closing components");
 
-    let not_closed = |from: usize| -> Vec<String> {
-        components[from..]
-            .iter()
-            .map(|c| c.info().to_string())
-            .collect()
-    };
+    let not_closed = |from: usize| -> &[String] { &names[from..components.len()] };
     let until = match budget {
         CloseBudget::Skip => {
             tracing::warn!(
@@ -611,12 +651,13 @@ async fn close_components(
     };
 
     let mut errors = Vec::new();
-    for (index, comp) in components.iter().enumerate() {
-        tracing::trace!(component = %comp.info(), "mad closing");
+    for (index, (comp, name)) in components.iter().zip(names).enumerate() {
+        tracing::trace!(component = %name, "mad closing");
         let close = async {
+            let close = runtime::panic::caught(comp.close());
             match until {
-                Some(at) => tokio::time::timeout_at(at, comp.close()).await.ok(),
-                None => Some(comp.close().await),
+                Some(at) => tokio::time::timeout_at(at, close).await.ok(),
+                None => Some(close.await),
             }
         };
         let stopped = async {
@@ -643,7 +684,13 @@ async fn close_components(
             );
             break;
         };
-        match closed {
+        let closed = closed.map_err(|message| {
+            tracing::error!(component = %name, "close() panicked: {message}");
+            MadError::RunError {
+                run: anyhow::anyhow!("component close panicked: {message}"),
+            }
+        });
+        match closed.and_then(|closed| closed) {
             Ok(()) | Err(MadError::CloseNotDefined) => {}
             // One component failing to close is no reason to leave the
             // others' connections and files open.

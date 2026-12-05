@@ -61,7 +61,7 @@ These hold because every wait notmad makes races a timer, except where you chose
 
 ## Reporting
 
-`run()` returns `Err` for component errors and panics, pre-stop gate panics, and `close()` errors. Aborted and abandoned components, timed-out gates and skipped closes are **not** errors. Each one produces a `warn!` line that names the stage and the components:
+`run()` returns `Err` for component errors and panics, pre-stop gate panics, and `close()` errors. No user hook panic unwinds out of `run()`: a panicking `setup()`, `close()` or `info()` is returned as a `RunError` (`component setup panicked: …` and so on), and the components already set up are still closed. `info()` is called once per component, before setup, and those names are used in every log line and warning. Aborted and abandoned components, timed-out gates and skipped closes are **not** errors. Each one produces a `warn!` line that names the stage and the components:
 
 | Event | Message |
 |---|---|
@@ -84,6 +84,6 @@ Dropping the `run()` future (for example a parent `Mad` aborting the component t
 - A signal during the `close()` calls after a normal run, or after a trigger stopped startup, is a second request to stop and is ignored. Once notmad's handlers are installed the signal no longer kills the process, so without a deadline a hung `close()` holds `run()` until the process is killed.
 - An abandoned component keeps running until the process exits. Without a deadline, `close()` is still called on it after the last stage, while its `run()` may still be executing.
 - Gates and `close()` run on `run()`'s own task. One that blocks its thread without yielding stalls `run()` itself, and no limit can cut it short, the deadline included.
-- A component aborted before it was first polled is named `unknown` in the warnings, because its name is read when it starts. With a deadline of zero there is no settle time at all, so aborted components are reported as abandoned even if they would have unwound.
+- With a deadline of zero there is no settle time at all, so aborted components are reported as abandoned even if they would have unwound.
 - Times are exact on tokio's clock; on a real one they include scheduling latency.
 - After `run()` returns, tokio keeps its SIGTERM and Ctrl-C handlers installed, so a later SIGTERM does not kill the process by default.

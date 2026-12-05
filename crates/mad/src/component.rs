@@ -84,7 +84,9 @@ pub trait Component: Send + Sync + 'static {
     /// Returns an optional name for the component.
     ///
     /// This name is used in logging and error messages to identify
-    /// which component is being processed.
+    /// which component is being processed. [`Mad::run`](crate::Mad::run)
+    /// calls it once per component, before any `setup()`; if it panics,
+    /// `run()` returns an error and nothing is set up.
     ///
     /// # Default
     ///
@@ -156,8 +158,10 @@ pub trait Component: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Errors during close are logged but don't prevent other components
-    /// from closing.
+    /// An error (or a panic) does not stop the other components from
+    /// closing; every one is returned from [`Mad::run`](crate::Mad::run),
+    /// together in an [`AggregateError`](crate::AggregateError) when there
+    /// are several.
     fn close(&self) -> impl Future<Output = Result<(), MadError>> + Send + '_ {
         async { Err(MadError::CloseNotDefined) }
     }
@@ -271,5 +275,18 @@ where
 {
     async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
         (self.inner)(cancellation_token).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_component_info_without_a_name_displays_as_unknown_until_named() {
+        let mut info = ComponentInfo::new();
+        assert_eq!(info.to_string(), "unknown");
+        info.with_name("http").with_name("grpc");
+        assert_eq!(info.to_string(), "grpc");
     }
 }

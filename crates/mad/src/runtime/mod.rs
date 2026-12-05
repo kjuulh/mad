@@ -1,3 +1,4 @@
+pub(crate) mod panic;
 mod stage;
 mod supervisor;
 mod trigger;
@@ -72,11 +73,16 @@ pub(crate) async fn until(at: Option<Instant>) {
     }
 }
 
-pub(crate) async fn run(stages: &[Stage], limits: Limits, trigger: &CancellationToken) -> Shutdown {
+pub(crate) async fn run(
+    stages: &[Stage],
+    names: &[String],
+    limits: Limits,
+    trigger: &CancellationToken,
+) -> Shutdown {
     let life = CancellationToken::new();
     // Cancelled however run() ends, including its future being dropped.
     let _life = life.clone().drop_guard();
-    let mut supervisor = Supervisor::spawn(stages, &life);
+    let mut supervisor = Supervisor::spawn(stages, names, &life);
 
     // Any component returning on its own also starts shutdown, keeping
     // notmad's original "first one done stops the rest".

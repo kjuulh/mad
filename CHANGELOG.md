@@ -61,9 +61,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HoldForDrain`) can go.
 - A panicking pre-stop gate no longer unwinds out of `Mad::run`; it is reported as an
   error and the stage still drains.
-- A component whose `info()` panics is reported as a component panic and starts
-  shutdown. Before, `run()` could hang (when a later stage was still running) or
-  swallow the panic and return `Ok`.
+- A panicking `setup()`, `close()` or `info()` no longer unwinds out of
+  `Mad::run`; it is returned as an error (`RunError("component setup
+  panicked: …")`, `… close panicked: …`, `… info panicked: …`) and the
+  components already set up are still closed. A panicking `close()` no longer
+  skips the components after it. Every component's `info()` is read once,
+  before setup, so a panicking one stops `run()` before anything is set up,
+  with an error naming its stage and position. Before, a panicking `info()`
+  could make `run()` hang (when a later stage was still running), swallow the
+  panic and return `Ok`, or unwind when the debug topology log or a trace line
+  was enabled.
 
 ### Changed
 - **SIGTERM or Ctrl-C during setup is a graceful stop.** Before, the default

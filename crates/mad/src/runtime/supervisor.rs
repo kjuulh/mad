@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock},
-};
+use std::collections::HashMap;
 
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -23,9 +20,7 @@ pub(crate) struct Supervisor {
 struct Slot {
     stage: usize,
     index: usize,
-    // Filled in by the task itself, so a panicking `info()` surfaces as that
-    // component's panic rather than as a panic out of `run()`.
-    name: Arc<OnceLock<String>>,
+    name: String,
     abort: AbortHandle,
 }
 
@@ -43,7 +38,8 @@ pub(crate) struct Aborted {
 impl Supervisor {
     /// Starts every component of every stage at once. Each stage's token is a
     /// child of `life`, so whatever ends `run()` also cancels every component.
-    pub(crate) fn spawn(stages: &[Stage], life: &CancellationToken) -> Self {
+    /// `names` holds every component's name in declaration order.
+    pub(crate) fn spawn(stages: &[Stage], names: &[String], life: &CancellationToken) -> Self {
         let mut supervisor = Self {
             tasks: JoinSet::new(),
             slots: HashMap::new(),
@@ -51,17 +47,16 @@ impl Supervisor {
             errors: Vec::new(),
         };
 
+        let mut names = names.iter();
         for (stage, members) in stages.iter().enumerate() {
             let token = life.child_token();
             for (index, comp) in members.components.iter().enumerate() {
                 let comp = comp.clone();
                 let cancel = token.child_token();
-                let name = Arc::new(OnceLock::new());
-                let named = name.clone();
+                let name = names.next().expect("a name for every component").clone();
+                let component = name.clone();
                 let abort = supervisor.tasks.spawn(async move {
-                    let info = comp.info();
-                    let _ = named.set(info.to_string());
-                    tracing::debug!(component = %info, stage, "mad running");
+                    tracing::debug!(component, stage, "mad running");
                     comp.run(cancel).await
                 });
                 supervisor.slots.insert(
@@ -88,8 +83,8 @@ impl Supervisor {
     pub(crate) async fn next_completion(&mut self) -> Option<usize> {
         let (id, res) = match self.tasks.join_next_with_id().await? {
             Ok((id, res)) => (id, Ok(res)),
-            // Two ways here: the component panicked (its `info()` included),
-            // or `abort` / `abort_all` cancelled it.
+            // Two ways here: the component panicked, or `abort` /
+            // `abort_all` cancelled it.
             Err(join) => (join.id(), Err(join)),
         };
         let slot = self
@@ -99,20 +94,20 @@ impl Supervisor {
         self.stages[slot.stage].live -= 1;
 
         let stage = slot.stage;
-        let name = slot.name.get();
+        let name = &slot.name;
         match res {
-            Ok(Ok(())) => tracing::debug!(component = ?name, stage, "component completed"),
+            Ok(Ok(())) => tracing::debug!(component = %name, stage, "component completed"),
             Ok(Err(e)) => {
-                tracing::debug!(error = e.to_string(), component = ?name, stage, "component completed with error");
+                tracing::debug!(error = e.to_string(), component = %name, stage, "component completed with error");
                 self.errors.push(e);
             }
             // Q5 in docs/decisions/0001: an abort is logged, not an error, until 1.0.
             Err(join) if join.is_cancelled() => {
-                tracing::debug!(component = ?name, stage, "component aborted");
+                tracing::debug!(component = %name, stage, "component aborted");
             }
             Err(join) => {
                 let e = run_error(&join);
-                tracing::debug!(error = e.to_string(), component = ?name, stage, "component panicked");
+                tracing::debug!(error = e.to_string(), component = %name, stage, "component panicked");
                 self.errors.push(e);
             }
         }
@@ -159,11 +154,7 @@ impl Supervisor {
                 Aborted {
                     id: *id,
                     order: (slot.stage, slot.index),
-                    name: slot
-                        .name
-                        .get()
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".to_string()),
+                    name: slot.name.clone(),
                 }
             })
             .collect();

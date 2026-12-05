@@ -123,6 +123,24 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn each_aggregated_error_lists_its_source_chain_numbered_from_one() {
+        let deep = || {
+            anyhow::Error::from(std::io::Error::other("disk gone"))
+                .context("read config")
+                .context("start db")
+        };
+        let agg = AggregateError::new(vec![MadError::Inner(deep()), MadError::Inner(deep())]);
+
+        assert_eq!(agg.get_errors().len(), 2);
+        assert_eq!(
+            agg.to_string(),
+            "2 component errors occurred:\n\
+             \n[Component 1] start db\n  1. read config\n  2. disk gone\
+             \n[Component 2] start db\n  1. read config\n  2. disk gone"
+        );
+    }
+
+    #[test]
     fn test_error_chaining_display() {
         // Test single error with context chain
         let base_error = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");

@@ -1,6 +1,5 @@
-use std::{any::Any, panic::AssertUnwindSafe, time::Duration};
+use std::time::Duration;
 
-use futures::FutureExt;
 use tokio::time::Instant;
 
 use crate::{MadError, PreStop};
@@ -38,7 +37,7 @@ pub(super) async fn shut_down(
 }
 
 enum GateEnd {
-    Finished(std::thread::Result<()>),
+    Finished(Result<(), String>),
     TimedOut,
     Deadline,
 }
@@ -59,7 +58,7 @@ async fn hold_gate(
         gate = %gate.label(),
         "pre-stop: stage still serving before drain"
     );
-    let gate_done = AssertUnwindSafe(async { gate.wait().await }).catch_unwind();
+    let gate_done = super::panic::caught(async { gate.wait().await });
     tokio::pin!(gate_done);
     let timed_out = until(timeout.map(|t| Instant::now() + t));
     tokio::pin!(timed_out);
@@ -76,8 +75,7 @@ async fn hold_gate(
 
     match end {
         GateEnd::Finished(Ok(())) => {}
-        GateEnd::Finished(Err(panic)) => {
-            let message = panic_message(panic.as_ref());
+        GateEnd::Finished(Err(message)) => {
             tracing::error!(stage, gate = %gate.label(), "pre-stop gate panicked: {message}");
             supervisor.record_error(MadError::RunError {
                 run: anyhow::anyhow!("pre-stop gate panicked: {message}"),
@@ -101,14 +99,6 @@ async fn hold_gate(
         }
     }
     Ok(())
-}
-
-fn panic_message(panic: &(dyn Any + Send)) -> &str {
-    panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload")
 }
 
 async fn drain(
