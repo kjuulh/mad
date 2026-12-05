@@ -16,6 +16,7 @@ impl Display for ComponentInfo {
 }
 
 impl ComponentInfo {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -176,17 +177,14 @@ trait AsyncComponent: Send + Sync + 'static {
 }
 
 impl<E: Component> AsyncComponent for E {
-    #[inline(always)]
     fn info_async(&self) -> ComponentInfo {
         self.info()
     }
 
-    #[inline(always)]
     fn setup_async(&self) -> Pin<Box<dyn Future<Output = Result<(), MadError>> + Send + '_>> {
         Box::pin(self.setup())
     }
 
-    #[inline(always)]
     fn run_async(
         &self,
         cancellation_token: CancellationToken,
@@ -194,7 +192,6 @@ impl<E: Component> AsyncComponent for E {
         Box::pin(self.run(cancellation_token))
     }
 
-    #[inline(always)]
     fn close_async(&self) -> Pin<Box<dyn Future<Output = Result<(), MadError>> + Send + '_>> {
         Box::pin(self.close())
     }
@@ -202,26 +199,23 @@ impl<E: Component> AsyncComponent for E {
 
 #[derive(Clone)]
 pub struct SharedComponent {
-    component: Arc<dyn AsyncComponent + Send + Sync + 'static>,
+    component: Arc<dyn AsyncComponent>,
 }
 
 impl SharedComponent {
-    #[inline(always)]
+    #[must_use]
     pub fn info(&self) -> ComponentInfo {
         self.component.info_async()
     }
 
-    #[inline(always)]
     pub(crate) async fn setup(&self) -> Result<(), MadError> {
         self.component.setup_async().await
     }
 
-    #[inline(always)]
     pub(crate) async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
         self.component.run_async(cancellation_token).await
     }
 
-    #[inline(always)]
     pub(crate) async fn close(&self) -> Result<(), MadError> {
         self.component.close_async().await
     }
@@ -267,19 +261,7 @@ where
     F: Fn(CancellationToken) -> Fut + Send + Sync + 'static,
     Fut: futures::Future<Output = Result<(), MadError>> + Send + 'static,
 {
-    pub(crate) inner: Box<F>,
-}
-
-impl<F, Fut> ClosureComponent<F, Fut>
-where
-    F: Fn(CancellationToken) -> Fut + Send + Sync + 'static,
-    Fut: futures::Future<Output = Result<(), MadError>> + Send + 'static,
-{
-    pub async fn execute(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
-        (*self.inner)(cancellation_token).await?;
-
-        Ok(())
-    }
+    pub(crate) inner: F,
 }
 
 impl<F, Fut> Component for ClosureComponent<F, Fut>
@@ -288,6 +270,6 @@ where
     Fut: futures::Future<Output = Result<(), MadError>> + Send + 'static,
 {
     async fn run(&self, cancellation_token: CancellationToken) -> Result<(), MadError> {
-        self.execute(cancellation_token).await
+        (self.inner)(cancellation_token).await
     }
 }

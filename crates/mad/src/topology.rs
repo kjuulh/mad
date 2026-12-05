@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::{fmt::Display, time::Duration};
 
 /// A snapshot of the app's shutdown topology: the stages in **drain order**
@@ -54,6 +55,7 @@ pub struct TopologyStage {
 
 impl Topology {
     /// Render as compact JSON (dependency-free).
+    #[must_use]
     pub fn to_json(&self) -> String {
         fn esc(s: &str) -> String {
             s.replace('\\', "\\\\")
@@ -69,21 +71,23 @@ impl Topology {
                 Some(label) => format!("\"{}\"", esc(label)),
                 None => "null".to_string(),
             };
-            out.push_str(&format!(
-                "{{\"index\":{},\"drain_order\":{},\"parallel\":{},\"pre_stop\":{},",
+            let _ = write!(
+                out,
+                "{{\"index\":{},\"drain_order\":{},\"parallel\":{},\"pre_stop\":{pre_stop},",
                 st.index,
                 st.index + 1,
                 st.components.len() > 1,
-                pre_stop,
-            ));
+            );
             // Only stages that override a limit gain keys, so the output for
             // a 0.14 configuration stays byte-identical.
             if let (Some(_), Some(timeout)) = (&st.pre_stop, st.pre_stop_timeout) {
-                out.push_str(&format!("\"pre_stop_timeout_ms\":{},", timeout.as_millis()));
+                let _ = write!(out, "\"pre_stop_timeout_ms\":{},", timeout.as_millis());
             }
             if st.grace_overridden {
                 match st.grace {
-                    Some(grace) => out.push_str(&format!("\"grace_ms\":{},", grace.as_millis())),
+                    Some(grace) => {
+                        let _ = write!(out, "\"grace_ms\":{},", grace.as_millis());
+                    }
                     None => out.push_str("\"grace_ms\":null,"),
                 }
             }

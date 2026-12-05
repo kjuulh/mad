@@ -52,7 +52,7 @@ impl Deadline {
     }
 
     pub(crate) async fn hard(&self) {
-        until(self.hard).await
+        until(self.hard).await;
     }
 
     pub(crate) fn close_budget(&self) -> CloseBudget {

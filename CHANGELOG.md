@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The topology's JSON (`grace_ms`, `pre_stop_timeout_ms`) and diagram
   (`[grace 5s]`, `[gate ≤ 30s]`) show them only for stages that set them, so the
   output for an existing configuration is byte-identical.
+- `#[must_use]` on the `Stage` builder methods and `stage()`, and on
+  `Mad::builder`, `Mad::topology`, `Topology::to_json`, `ComponentInfo::new`,
+  `SharedComponent::info` and `AggregateError::{get_errors, take_errors}`.
+  Discarding one (for example `stage(x).cancellation(..)` without passing the
+  result on) was a silent bug; it is now a compiler warning.
 - `warn!` lines that name the components aborted or abandoned at a grace or the
   deadline, gates that timed out or were skipped, and components whose `close()`
   the deadline skipped. See `docs/shutdown.md`.

@@ -111,7 +111,7 @@ impl Supervisor {
                 tracing::debug!(component = ?name, stage, "component aborted");
             }
             Err(join) => {
-                let e = run_error(join);
+                let e = run_error(&join);
                 tracing::debug!(error = e.to_string(), component = ?name, stage, "component panicked");
                 self.errors.push(e);
             }
@@ -188,14 +188,14 @@ impl Aborted {
     }
 }
 
-fn run_error(join: JoinError) -> MadError {
+fn run_error(join: &JoinError) -> MadError {
     if join.is_panic() {
         MadError::RunError {
-            run: anyhow::anyhow!("component panicked: {}", join),
+            run: anyhow::anyhow!("component panicked: {join}"),
         }
     } else {
         MadError::RunError {
-            run: anyhow::anyhow!("component faced unknown error: {}", join),
+            run: anyhow::anyhow!("component faced unknown error: {join}"),
         }
     }
 }

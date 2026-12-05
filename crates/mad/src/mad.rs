@@ -80,6 +80,7 @@ impl Mad {
     ///
     /// let mut app = Mad::builder();
     /// ```
+    #[must_use]
     pub fn builder() -> Self {
         Self {
             stages: Vec::new(),
@@ -218,7 +219,7 @@ impl Mad {
         F: Fn(CancellationToken) -> Fut + Send + Sync + 'static,
         Fut: futures::Future<Output = Result<(), MadError>> + Send + 'static,
     {
-        let comp = ClosureComponent { inner: Box::new(f) };
+        let comp = ClosureComponent { inner: f };
 
         self.add(comp)
     }
@@ -387,6 +388,7 @@ impl Mad {
     /// components in each. Handy to log at startup so the shutdown ordering is
     /// visible — `println!("{}", app.topology())` prints a nested diagram, and
     /// [`Topology::to_json`] emits JSON.
+    #[must_use]
     pub fn topology(&self) -> Topology {
         Topology {
             stages: self
@@ -428,6 +430,11 @@ impl Mad {
     /// closed. [`shutdown_deadline`](Mad::shutdown_deadline) counts from the
     /// failure or the trigger and bounds those `close()` calls as it bounds a
     /// normal shutdown.
+    ///
+    /// # Errors
+    ///
+    /// See the returns below; aborted, abandoned and timed-out work is
+    /// logged, not returned.
     ///
     /// # Returns
     ///

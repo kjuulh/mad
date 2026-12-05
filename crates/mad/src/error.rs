@@ -78,10 +78,12 @@ impl AggregateError {
     ///     _ => {}
     /// }
     /// ```
+    #[must_use]
     pub fn get_errors(&self) -> &[MadError] {
         &self.errors
     }
 
+    #[must_use]
     pub fn take_errors(self) -> Vec<MadError> {
         self.errors
     }
@@ -105,7 +107,7 @@ impl Display for AggregateError {
             let mut source = error.source();
             let mut level = 1;
             while let Some(err) = source {
-                write!(f, "\n  {}. {}", level, err)?;
+                write!(f, "\n  {level}. {err}")?;
                 source = err.source();
                 level += 1;
             }

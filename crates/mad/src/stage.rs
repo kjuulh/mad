@@ -29,6 +29,7 @@ impl Stage {
 
     /// Add another component to this stage. Members of a stage run and drain in
     /// parallel.
+    #[must_use]
     pub fn and(mut self, component: impl IntoComponent) -> Self {
         self.components.push(component.into_component());
         self
@@ -36,12 +37,13 @@ impl Stage {
 
     /// Add a closure component to this stage — sugar for [`Stage::and`] over an
     /// `add_fn`-style closure.
+    #[must_use]
     pub fn and_fn<F, Fut>(self, f: F) -> Self
     where
         F: Fn(CancellationToken) -> Fut + Send + Sync + 'static,
         Fut: futures::Future<Output = Result<(), MadError>> + Send + 'static,
     {
-        self.and(ClosureComponent { inner: Box::new(f) })
+        self.and(ClosureComponent { inner: f })
     }
 
     /// Keep this stage **serving** for `delay` once shutdown reaches it, *before*
@@ -66,6 +68,7 @@ impl Stage {
     ///     .await
     /// # }
     /// ```
+    #[must_use]
     pub fn drain_after(self, delay: std::time::Duration) -> Self {
         self.pre_stop(DrainAfter(delay))
     }
@@ -78,6 +81,7 @@ impl Stage {
     /// you bound it with [`Stage::pre_stop_timeout`] or
     /// [`Mad::shutdown_deadline`](crate::Mad::shutdown_deadline); the stage's
     /// grace only starts once draining has begun.
+    #[must_use]
     pub fn pre_stop(mut self, pre_stop: impl PreStop) -> Self {
         self.pre_stop = Some(Box::new(pre_stop));
         self
@@ -125,6 +129,7 @@ impl Stage {
     /// # Ok::<_, MadError>(())
     /// # }).unwrap();
     /// ```
+    #[must_use]
     pub fn cancellation(mut self, grace: Option<Duration>) -> Self {
         self.grace = Some(grace);
         self
@@ -167,6 +172,7 @@ impl Stage {
     /// # Ok::<_, MadError>(())
     /// # }).unwrap();
     /// ```
+    #[must_use]
     pub fn pre_stop_timeout(mut self, timeout: Duration) -> Self {
         self.pre_stop_timeout = Some(timeout);
         self
@@ -240,6 +246,7 @@ where
 /// # let (http, grpc) = (S, S);
 /// Mad::builder().add(stage(http).and(grpc));
 /// ```
+#[must_use]
 pub fn stage(component: impl IntoComponent) -> Stage {
     Stage::of(component)
 }
