@@ -102,6 +102,14 @@ impl Supervisor {
         self.stages[stage].live
     }
 
+    pub(crate) fn any_live(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    pub(crate) fn record_error(&mut self, error: MadError) {
+        self.errors.push(error);
+    }
+
     pub(crate) fn cancel(&self, stage: usize) {
         self.stages[stage].graceful.cancel();
     }

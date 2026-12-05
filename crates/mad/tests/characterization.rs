@@ -3,11 +3,11 @@
 //! up as a changed number rather than as a flaky timeout.
 //!
 //! Some of them pin behaviour that is known to be wrong (a forced component is
-//! detached and reported as success; a pre-stop gate is skipped or cut short
-//! when its stage empties). Those say so; they exist so the behaviour changes
-//! only in a commit that means to change it.
+//! detached and reported as success). Those say so; they exist so the behaviour
+//! changes only in a commit that means to change it. Tests that such a commit
+//! flipped name it.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc::RecvTimeoutError};
 use std::time::Duration;
 
 use notmad::{Component, ComponentInfo, Mad, MadError, stage};
@@ -177,10 +177,19 @@ trait RunBounded {
     async fn run_bounded(&mut self) -> Result<(), MadError>;
 }
 
-// A shutdown that hangs would otherwise hang the test binary; on the paused
-// clock the bound is reached at once, so the test fails instead.
+// A shutdown that waits forever would otherwise hang the test binary; on the
+// paused clock the bound is reached at once, so the test fails instead. A busy
+// loop never lets the paused clock advance, so a wall-clock watchdog aborts the
+// binary for that case.
 impl RunBounded for Mad {
     async fn run_bounded(&mut self) -> Result<(), MadError> {
+        let (_finished, watchdog) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if watchdog.recv_timeout(secs(60)) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("run() spun for 60 s of wall time without letting paused time advance");
+                std::process::abort();
+            }
+        });
         tokio::time::timeout(secs(24 * 3600), self.run())
             .await
             .expect("run() did not return within a day of paused time")
@@ -343,10 +352,10 @@ async fn forced_component_reports_ok_and_keeps_running() {
     );
 }
 
-// Known-wrong 0.14 behaviour: the gate guards external work, yet is skipped
-// because its stage's own components have returned.
+// Flipped by "fix(shutdown): run a stage's pre-stop gate even when its
+// components have returned". 0.14 skipped this gate and returned at t = 0.
 #[tokio::test(start_paused = true)]
-async fn gate_skipped_when_stage_already_empty() {
+async fn gate_runs_when_stage_already_empty() {
     let clock = Clock::new();
     let gate_clock = clock.clone();
     Mad::builder()
@@ -358,6 +367,7 @@ async fn gate_skipped_when_stage_already_empty() {
                 async move {
                     c.mark("gate started");
                     tokio::time::sleep(secs(30)).await;
+                    c.mark("gate passed");
                 }
             }),
         )
@@ -365,14 +375,18 @@ async fn gate_skipped_when_stage_already_empty() {
         .await
         .unwrap();
 
-    assert!(!clock.saw("gate started"), "{:?}", clock.events());
+    assert_eq!(clock.at("returns stopped"), secs(0));
     assert_eq!(clock.at("waits cancelled"), secs(0));
-    assert_eq!(clock.now(), secs(0));
+    assert_eq!(clock.at("gate started"), secs(0));
+    assert_eq!(clock.at("gate passed"), secs(30));
+    assert_eq!(clock.now(), secs(30));
 }
 
-// Known-wrong 0.14 behaviour: the gate is dropped as soon as its stage empties.
+// Flipped by "fix(shutdown): run a stage's pre-stop gate even when its
+// components have returned". 0.14 dropped the gate when its stage emptied at
+// t = 5 s and returned then.
 #[tokio::test(start_paused = true)]
-async fn gate_cut_short_when_stage_empties() {
+async fn gate_runs_to_completion_when_stage_empties_during_it() {
     let clock = Clock::new();
     mad_triggered_at(secs(1))
         .add(stage(probe("a", &clock, Behaviour::ExitsAfter(secs(5)))).drain_after(secs(30)))
@@ -381,7 +395,123 @@ async fn gate_cut_short_when_stage_empties() {
         .unwrap();
 
     assert_eq!(clock.at("a stopped"), secs(5));
-    assert_eq!(clock.now(), secs(5));
+    assert_eq!(clock.now(), secs(31));
+}
+
+// 0.14 also ended a gate once every component in every stage had returned.
+#[tokio::test(start_paused = true)]
+async fn gate_runs_when_every_component_everywhere_has_returned() {
+    let clock = Clock::new();
+    let gate_clock = clock.clone();
+    mad_triggered_at(secs(1))
+        .add(stage(probe("a", &clock, Behaviour::ExitsAfter(secs(5)))).drain_after(secs(30)))
+        .add(
+            stage(probe("b", &clock, Behaviour::ExitsAfter(secs(5)))).pre_stop(move || {
+                let c = gate_clock.clone();
+                async move {
+                    c.mark("second gate started");
+                    tokio::time::sleep(secs(10)).await;
+                }
+            }),
+        )
+        .run_bounded()
+        .await
+        .unwrap();
+
+    assert_eq!(clock.at("a stopped"), secs(5));
+    assert_eq!(clock.at("b stopped"), secs(5));
+    assert_eq!(clock.at("second gate started"), secs(31));
+    assert_eq!(clock.now(), secs(41));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gate_panic_is_reported_and_stage_still_drains() {
+    let clock = Clock::new();
+    let res = mad_triggered_at_start()
+        .cancellation(Some(secs(10)))
+        .add(
+            stage(probe("gated", &clock, Behaviour::DrainsIn(secs(1)))).pre_stop(|| async {
+                tokio::time::sleep(secs(2)).await;
+                panic!("gate boom");
+            }),
+        )
+        .add(probe("next", &clock, Behaviour::DrainsIn(secs(0))))
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.at("gated cancelled"), secs(2));
+    assert_eq!(clock.at("gated stopped"), secs(3));
+    assert_eq!(clock.at("next cancelled"), secs(3));
+    assert!(clock.saw("gated closed") && clock.saw("next closed"));
+    assert_eq!(clock.now(), secs(3));
+    assert_eq!(
+        aggregated(res.unwrap_err()),
+        vec!["pre-stop gate panicked: gate boom"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn errors_during_a_gate_are_reported_in_the_order_they_happened() {
+    let clock = Clock::new();
+    let res = mad_triggered_at_start()
+        .add(
+            stage(probe("http", &clock, Behaviour::FailsAfter(secs(5)))).pre_stop(|| async {
+                tokio::time::sleep(secs(30)).await;
+                panic!("gate boom");
+            }),
+        )
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.at("http stopped"), secs(5));
+    assert_eq!(clock.now(), secs(30));
+    assert_eq!(
+        aggregated(res.unwrap_err()),
+        vec!["http failed", "pre-stop gate panicked: gate boom"]
+    );
+}
+
+// A closure gate runs its body when the gate is called, before any future
+// exists, so that panic must be contained as well.
+#[tokio::test(start_paused = true)]
+async fn gate_that_panics_before_returning_a_future_is_reported() {
+    let clock = Clock::new();
+    let res = mad_triggered_at_start()
+        .cancellation(Some(secs(10)))
+        .add(
+            stage(probe("gated", &clock, Behaviour::DrainsIn(secs(1))))
+                .pre_stop(|| -> std::future::Ready<()> { panic!("gate refused to start") }),
+        )
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.at("gated cancelled"), secs(0));
+    assert_eq!(clock.now(), secs(1));
+    assert_eq!(
+        aggregated(res.unwrap_err()),
+        vec!["pre-stop gate panicked: gate refused to start"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn gate_runs_after_component_crash_trigger() {
+    let clock = Clock::new();
+    let res = Mad::builder()
+        .signals(false)
+        .cancellation(Some(secs(10)))
+        .add(stage(probe("http", &clock, Behaviour::PanicsAfter(secs(3)))).drain_after(secs(20)))
+        .add(probe("db", &clock, Behaviour::DrainsIn(secs(1))))
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.at("db cancelled"), secs(23));
+    assert_eq!(clock.now(), secs(24));
+    let errors = aggregated(res.unwrap_err());
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("component panicked") && errors[0].contains("http panicked on purpose"),
+        "{errors:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

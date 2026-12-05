@@ -353,7 +353,7 @@ impl Mad {
     /// # Returns
     ///
     /// * `Ok(())` if all components shut down cleanly
-    /// * `Err(MadError)` if any component fails
+    /// * `Err(MadError)` if any component fails, or a pre-stop gate panics
     ///
     /// # Example
     ///

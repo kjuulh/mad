@@ -1,6 +1,8 @@
-use std::time::Duration;
+use std::{any::Any, panic::AssertUnwindSafe, time::Duration};
 
-use crate::PreStop;
+use futures::FutureExt;
+
+use crate::{MadError, PreStop};
 
 use super::supervisor::Supervisor;
 
@@ -10,13 +12,6 @@ pub(super) async fn shut_down(
     gate: Option<&dyn PreStop>,
     grace: Option<Duration>,
 ) {
-    // A stage whose components have all returned is skipped, gate included.
-    // That is a known bug (docs/decisions/0001): the gate guards work outside
-    // the stage, whatever its components have done.
-    if supervisor.live(stage) == 0 {
-        return;
-    }
-
     if let Some(gate) = gate {
         hold_gate(supervisor, stage, gate).await;
     }
@@ -28,29 +23,40 @@ pub(super) async fn shut_down(
     drain(supervisor, stage, grace).await;
 }
 
-/// Keeps the stage serving until its gate resolves. Completions that arrive
-/// meanwhile are recorded. The gate also ends early once its own stage has
-/// emptied, which cuts short the external work it guards (a known bug,
-/// docs/decisions/0001).
+/// The gate guards work outside the stage, so it runs to completion whatever
+/// the stage's components do. `wait()` is called inside the `catch_unwind`
+/// because a closure gate runs its body there, before any future exists.
 async fn hold_gate(supervisor: &mut Supervisor, stage: usize, gate: &dyn PreStop) {
     tracing::debug!(
         stage,
         gate = %gate.label(),
         "pre-stop: stage still serving before drain"
     );
-    let gate = gate.wait();
-    tokio::pin!(gate);
-    loop {
+    let gate_done = AssertUnwindSafe(async { gate.wait().await }).catch_unwind();
+    tokio::pin!(gate_done);
+    let passed = loop {
         tokio::select! {
-            _ = &mut gate => break,
-            completed = supervisor.next_completion() => if completed.is_none() {
-                break;
-            },
+            passed = &mut gate_done => break passed,
+            // An empty set completes at once; unguarded, this would spin.
+            _ = supervisor.next_completion(), if supervisor.any_live() => {}
         }
-        if supervisor.live(stage) == 0 {
-            break;
-        }
+    };
+
+    if let Err(panic) = passed {
+        let message = panic_message(panic.as_ref());
+        tracing::error!(stage, gate = %gate.label(), "pre-stop gate panicked: {message}");
+        supervisor.record_error(MadError::RunError {
+            run: anyhow::anyhow!("pre-stop gate panicked: {message}"),
+        });
     }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 
 async fn drain(supervisor: &mut Supervisor, stage: usize, grace: Option<Duration>) {

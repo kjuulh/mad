@@ -29,7 +29,7 @@ impl Stage {
         self.and(ClosureComponent { inner: Box::new(f) })
     }
 
-    /// Keep this stage **serving** for `delay` after shutdown begins, *before*
+    /// Keep this stage **serving** for `delay` once shutdown reaches it, *before*
     /// its components are asked to drain — sugar for `.pre_stop(DrainAfter(delay))`.
     ///
     /// Sized to the ALB/ECS deregistration window: ECS deregisters the task from
@@ -58,7 +58,8 @@ impl Stage {
     /// Install a custom [`PreStop`] gate: the stage keeps serving until the gate
     /// resolves, then drains. Use [`DrainAfter`] for a fixed delay (see
     /// [`Stage::drain_after`]), or any async task — poll target health, wait for
-    /// an in-flight counter to hit zero, block on a channel. The gate must be
+    /// an in-flight counter to hit zero, block on a channel. The gate runs even
+    /// if the stage's components have already returned. It must be
     /// self-bounding; the force-timeout only applies once draining has begun.
     pub fn pre_stop(mut self, pre_stop: impl PreStop) -> Self {
         self.pre_stop = Some(Box::new(pre_stop));
@@ -75,6 +76,13 @@ impl Stage {
 /// signal, wait for an in-flight request counter to reach zero, block on a
 /// channel, etc. Implemented for any `Fn() -> Future<Output = ()>`, so a closure
 /// works directly.
+///
+/// The gate runs to completion once shutdown reaches its stage, whatever the
+/// stage's components have done: it guards work outside the stage, so it still
+/// runs when every component of the stage has already returned, when they return
+/// while it waits, and when the shutdown was caused by a component crashing. A
+/// gate that panics is reported as an error from [`Mad::run`](crate::Mad::run),
+/// and its stage still drains.
 ///
 /// The gate must be **self-bounding** (resolve in finite time): the force-timeout
 /// configured via [`Mad::cancellation`](crate::Mad::cancellation) only kicks in *after* draining begins, so

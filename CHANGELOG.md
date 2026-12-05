@@ -7,19 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A stage's pre-stop gate now always runs once shutdown reaches the stage. Before, it
+  was skipped when every component of the stage had already returned, and abandoned
+  as soon as the stage emptied during the gate (or every component in every stage had
+  returned). Components that only existed to keep a gated stage non-empty (forest's
+  `HoldForDrain`) can go.
+- A panicking pre-stop gate no longer unwinds out of `Mad::run`; it is reported as an
+  error and the stage still drains.
 - A component whose `info()` panics is reported as a component panic and starts
   shutdown. Before, `run()` could hang (when a later stage was still running) or
   swallow the panic and return `Ok`.
 
 ### Changed
+- Shutdown can take longer: a gate on a stage whose components have already returned,
+  or return while it waits, now runs for its full configured length, including after a
+  component crash (e.g. an ingress stage's `drain_after` window after its server
+  died). There is no opt-out in 0.14.1; `Stage::pre_stop_timeout` arrives in 0.15.
+- `Mad::run` returns `Err` (not a panic) when a pre-stop gate panics:
+  `RunError("pre-stop gate panicked: …")`, alongside any component errors.
 - Log targets are now module paths under `notmad::` (for example
   `notmad::runtime::stage`) instead of `notmad`. Prefix filters such as
   `RUST_LOG=notmad=debug` are unaffected; only an exact match on the target
   `notmad` changes.
 - The minimum tokio version is 1.49 (was any 1.x).
 - Internal: the shutdown driver was restructured into a supervisor with
-  per-stage phases. No other behaviour changes; characterization tests pin the
-  0.14.0 behaviour.
+  per-stage phases. It changes no behaviour beyond the entries above;
+  characterization tests pin the 0.14.0 behaviour.
 
 ## [0.14.0] - 2026-07-07
 
