@@ -1,0 +1,443 @@
+use std::pin::Pin;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::component::ClosureComponent;
+use crate::runtime::{self, Triggers};
+use crate::waiter::Waiter;
+use crate::{AggregateError, IntoComponent, IntoStage, MadError, Stage, Topology, TopologyStage};
+
+/// The main lifecycle manager for running multiple components.
+///
+/// `Mad` orchestrates the lifecycle of multiple components, ensuring they
+/// start up in order, run concurrently, and shut down gracefully.
+///
+/// # Example
+///
+/// ```rust
+/// use notmad::{Component, Mad};
+/// use tokio_util::sync::CancellationToken;
+///
+/// struct MyComponent;
+///
+/// impl Component for MyComponent {
+///     async fn run(&self, _cancel: CancellationToken) -> Result<(), notmad::MadError> {
+///         Ok(())
+///     }
+/// }
+///
+/// # async fn example() -> Result<(), notmad::MadError> {
+/// Mad::builder()
+///     .add(MyComponent)
+///     .run()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct Mad {
+    /// Components grouped into ordered shutdown stages — one per [`Mad::add`]
+    /// call. Startup is concurrent across all stages; shutdown drains stages in
+    /// declaration order — the first (outermost / ingress) stage first —
+    /// advancing only once a stage has fully stopped. Group several components
+    /// into a single parallel stage with [`stage`](crate::stage) + [`Stage::and`].
+    stages: Vec<Stage>,
+
+    should_cancel: Option<std::time::Duration>,
+
+    /// Whether to install the OS signal handler (SIGTERM / Ctrl-C) that begins
+    /// shutdown. On by default; disable with [`Mad::signals`] for a nested `Mad`
+    /// whose parent owns the process signals.
+    handle_signals: bool,
+
+    /// An external token that, when cancelled, begins this `Mad`'s ordered
+    /// shutdown — set via [`Mad::shutdown_on`]. Lets a parent drive a nested
+    /// `Mad`'s drain instead of (or alongside) OS signals.
+    external_shutdown: Option<CancellationToken>,
+
+    /// A raw future (axum `with_graceful_shutdown`-style) that, when it resolves,
+    /// begins shutdown — set via [`Mad::shutdown_on_future`]. Bridged to the
+    /// internal shutdown token when `run` starts (so it's polled on the runtime,
+    /// not at build time).
+    external_shutdown_task: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+}
+
+impl Mad {
+    /// Creates a new `Mad` builder.
+    ///
+    /// This is the entry point for constructing a MAD application.
+    /// Components are added using the builder pattern before calling `run()`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use notmad::Mad;
+    ///
+    /// let mut app = Mad::builder();
+    /// ```
+    pub fn builder() -> Self {
+        Self {
+            stages: Vec::new(),
+
+            should_cancel: Some(std::time::Duration::from_millis(100)),
+            handle_signals: true,
+            external_shutdown: None,
+            external_shutdown_task: None,
+        }
+    }
+
+    /// Adds a **shutdown stage** to the application.
+    ///
+    /// `add` takes anything that is [`IntoStage`]: a single component (the
+    /// common case — a component is itself a one-member stage), or several
+    /// components grouped into one stage with [`stage`](crate::stage) + [`Stage::and`] /
+    /// [`Stage::and_fn`]. **Each `add` call is its own stage.**
+    ///
+    /// All components across all stages **start concurrently**. On shutdown,
+    /// stages are drained **in the order they were added**: the first stage is
+    /// cancelled and fully drained — while every later stage is still running,
+    /// so in-flight work isn't starved of its dependencies — then the next
+    /// stage, and so on. Components within one stage are cancelled together and
+    /// drain in parallel. Each stage gets its own drain grace (see
+    /// [`Mad::cancellation`]) before it is force-stopped.
+    ///
+    /// So declare your outermost / ingress layer first and its dependencies
+    /// later. (This is the inverse of go-garden's `Add`, which sets up in add
+    /// order and tears down in reverse — here add order *is* drain order.)
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # use notmad::{Mad, Component, stage};
+    /// # use tokio_util::sync::CancellationToken;
+    /// # #[derive(Clone)] struct S;
+    /// # impl Component for S { async fn run(&self, _: CancellationToken) -> Result<(), notmad::MadError> { Ok(()) } }
+    /// # async fn example(http: S, grpc: S, consumer: S, publisher: S) -> Result<(), notmad::MadError> {
+    /// Mad::builder()
+    ///     .add(stage(http).and(grpc))   // stage 0 — ingress (http + grpc), drains first, in parallel
+    ///     .add(consumer)                // stage 1 — a lone component is a one-member stage
+    ///     .add(publisher)               // stage 2 — drains last
+    ///     .run()
+    ///     .await
+    /// # }
+    /// ```
+    pub fn add(&mut self, stage: impl IntoStage) -> &mut Self {
+        self.stages.push(stage.into_stage());
+
+        self
+    }
+
+    /// Conditionally adds a component based on a boolean condition.
+    ///
+    /// If the condition is false, a waiter component is added instead,
+    /// which simply waits for cancellation without doing any work.
+    ///
+    /// # Arguments
+    ///
+    /// * `condition` - If true, adds the component; if false, adds a waiter
+    /// * `component` - The component to add if condition is true
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use notmad::Mad;
+    /// # use notmad::Component;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # struct DebugService;
+    /// # impl Component for DebugService {
+    /// #     async fn run(&self, _: CancellationToken) -> Result<(), notmad::MadError> { Ok(()) }
+    /// # }
+    ///
+    /// let enable_debug = std::env::var("DEBUG").is_ok();
+    ///
+    /// Mad::builder()
+    ///     .add_conditional(enable_debug, DebugService);
+    /// ```
+    pub fn add_conditional(&mut self, condition: bool, component: impl IntoComponent) -> &mut Self {
+        if condition {
+            self.add(component)
+        } else {
+            self.add(Waiter::new(component.into_component()))
+        }
+    }
+
+    /// Adds a waiter component that does nothing but wait for cancellation.
+    ///
+    /// This is useful when you need a placeholder component or want
+    /// the application to keep running without any specific work.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # async fn example() {
+    /// use notmad::Mad;
+    ///
+    /// Mad::builder()
+    ///     .add_wait()  // Keeps the app running until shutdown signal
+    ///     .run()
+    ///     .await;
+    /// # }
+    /// ```
+    pub fn add_wait(&mut self) -> &mut Self {
+        self.add(Waiter::default())
+    }
+
+    /// Adds a closure or function as a component.
+    ///
+    /// This is a convenient way to add simple components without
+    /// creating a full struct that implements `Component`.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - A closure that takes a `CancellationToken` and returns a future
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use notmad::Mad;
+    /// use tokio_util::sync::CancellationToken;
+    ///
+    /// Mad::builder()
+    ///     .add_fn(|cancel: CancellationToken| async move {
+    ///         while !cancel.is_cancelled() {
+    ///             println!("Working...");
+    ///             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    ///         }
+    ///         Ok(())
+    ///     });
+    /// ```
+    pub fn add_fn<F, Fut>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: futures::Future<Output = Result<(), MadError>> + Send + 'static,
+    {
+        let comp = ClosureComponent { inner: Box::new(f) };
+
+        self.add(comp)
+    }
+
+    /// Configures the cancellation timeout behavior.
+    ///
+    /// When a shutdown signal is received, MAD will:
+    /// 1. Send cancellation tokens to all components
+    /// 2. Wait for the specified duration
+    /// 3. Force shutdown if components haven't stopped
+    ///
+    /// # Arguments
+    ///
+    /// * `should_cancel` - Duration to wait after cancellation before forcing shutdown.
+    ///   Pass `None` to wait indefinitely.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # async fn example() {
+    /// use notmad::Mad;
+    /// use std::time::Duration;
+    ///
+    /// Mad::builder()
+    ///     .cancellation(Some(Duration::from_secs(30)))  // 30 second grace period
+    ///     .run()
+    ///     .await;
+    /// # }
+    /// ```
+    pub fn cancellation(&mut self, should_cancel: Option<std::time::Duration>) -> &mut Self {
+        self.should_cancel = should_cancel;
+
+        self
+    }
+
+    /// Enable or disable the built-in OS signal handler (SIGTERM / Ctrl-C) that
+    /// begins shutdown. **Enabled by default.**
+    ///
+    /// Disable it for a **nested `Mad`** — one run as a component inside another
+    /// `Mad` (or otherwise embedded in a process whose lifecycle something else
+    /// owns). Two `Mad`s both trapping the process signals race each other; the
+    /// inner one should instead be driven by its parent via [`Mad::shutdown_on`]
+    /// so it drains as part of the parent's ordered shutdown.
+    ///
+    /// ```rust,no_run
+    /// # use notmad::Mad;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # async fn example(parent_cancel: CancellationToken) -> Result<(), notmad::MadError> {
+    /// // A nested Mad: the parent owns process signals and drives shutdown.
+    /// Mad::builder()
+    ///     .signals(false)
+    ///     .shutdown_on(parent_cancel)
+    ///     .run()
+    ///     .await
+    /// # }
+    /// ```
+    ///
+    /// > **Note:** the default is `true` for backwards compatibility, but a
+    /// > self-signal-trapping default is the wrong choice for the common
+    /// > embedded case. The next breaking release should flip this to **off by
+    /// > default** (opt in to signal handling at the process's top-level `Mad`).
+    pub fn signals(&mut self, enabled: bool) -> &mut Self {
+        self.handle_signals = enabled;
+
+        self
+    }
+
+    /// Begin this `Mad`'s ordered shutdown when `token` is cancelled — in
+    /// addition to (or, with [`Mad::signals`]`(false)`, instead of) OS signals.
+    ///
+    /// This is how a parent drives a **nested `Mad`**: hand it the cancellation
+    /// token the parent passes to the wrapping component's `run`, so the inner
+    /// `Mad` drains in step with the parent's staged shutdown rather than only
+    /// on its own process signal.
+    pub fn shutdown_on(&mut self, token: CancellationToken) -> &mut Self {
+        self.external_shutdown = Some(token);
+
+        self
+    }
+
+    /// Begin this `Mad`'s ordered shutdown when `task` (a raw future) resolves —
+    /// the same ergonomic shape as axum's `with_graceful_shutdown`. Internally
+    /// this is bridged to a cancellation token (the future is polled on the
+    /// runtime when [`run`](Mad::run) starts, then cancels the token), so both
+    /// styles are available: pass a [`CancellationToken`] to [`Mad::shutdown_on`],
+    /// or an `async` block here.
+    ///
+    /// ```rust,no_run
+    /// # use notmad::Mad;
+    /// # async fn example() -> Result<(), notmad::MadError> {
+    /// Mad::builder()
+    ///     .shutdown_on_future(async {
+    ///         let _ = tokio::signal::ctrl_c().await;
+    ///     })
+    ///     .run()
+    ///     .await
+    /// # }
+    /// ```
+    pub fn shutdown_on_future<F>(&mut self, task: F) -> &mut Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.external_shutdown_task = Some(Box::pin(task));
+
+        self
+    }
+
+    /// Describe the shutdown [`Topology`]: the stages in drain order and the
+    /// components in each. Handy to log at startup so the shutdown ordering is
+    /// visible — `println!("{}", app.topology())` prints a nested diagram, and
+    /// [`Topology::to_json`] emits JSON.
+    pub fn topology(&self) -> Topology {
+        Topology {
+            stages: self
+                .stages
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| TopologyStage {
+                    index,
+                    pre_stop: stage.pre_stop.as_ref().map(|p| p.label()),
+                    components: stage
+                        .components
+                        .iter()
+                        .map(|c| c.info().to_string())
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Runs all components until completion or shutdown.
+    ///
+    /// This method:
+    /// 1. Calls `setup()` on all components (in order)
+    /// 2. Starts all components concurrently
+    /// 3. Waits for shutdown signal (SIGTERM, Ctrl+C) or component failure
+    /// 4. Sends cancellation to all components
+    /// 5. Calls `close()` on all components (in order)
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(())` if all components shut down cleanly
+    /// * `Err(MadError)` if any component fails
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # use notmad::Mad;
+    /// # async fn example() -> Result<(), notmad::MadError> {
+    /// Mad::builder()
+    ///     .add_wait()
+    ///     .run()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&mut self) -> Result<(), MadError> {
+        tracing::info!("running mad setup");
+        tracing::debug!("shutdown topology:\n{}", self.topology());
+
+        self.setup_components().await?;
+
+        let run_result = self.run_components().await;
+
+        let close_result = self.close_components().await;
+
+        tracing::info!("mad is closed down");
+        match (run_result, close_result) {
+            (Err(run), Err(close)) => {
+                return Err(MadError::AggregateError(AggregateError::new(vec![
+                    run, close,
+                ])));
+            }
+            (Ok(_), Ok(_)) => {}
+            (Ok(_), Err(close)) => return Err(close),
+            (Err(run), Ok(_)) => return Err(run),
+        }
+
+        Ok(())
+    }
+
+    async fn setup_components(&mut self) -> Result<(), MadError> {
+        tracing::debug!("setting up components");
+
+        for comp in self.stages.iter().flat_map(|s| s.components.iter()) {
+            tracing::trace!(component = %comp.info(), "mad setting up");
+
+            match comp.setup().await {
+                Ok(_) | Err(MadError::SetupNotDefined) => {}
+                Err(e) => return Err(e),
+            };
+        }
+
+        tracing::debug!("finished setting up components");
+
+        Ok(())
+    }
+
+    async fn run_components(&mut self) -> Result<(), MadError> {
+        tracing::debug!("running components");
+
+        if self.stages.iter().all(|s| s.components.is_empty()) {
+            tracing::debug!("no components to run");
+            return Ok(());
+        }
+
+        let triggers = Triggers {
+            signals: self.handle_signals,
+            token: self.external_shutdown.clone(),
+            future: self.external_shutdown_task.take(),
+        };
+        runtime::run(&self.stages, self.should_cancel, triggers).await
+    }
+
+    async fn close_components(&mut self) -> Result<(), MadError> {
+        tracing::debug!("closing components");
+
+        for comp in self.stages.iter().flat_map(|s| s.components.iter()) {
+            tracing::trace!(component = %comp.info(), "mad closing");
+            match comp.close().await {
+                Ok(_) | Err(MadError::CloseNotDefined) => {}
+                Err(e) => return Err(e),
+            };
+        }
+
+        tracing::debug!("closed components");
+
+        Ok(())
+    }
+}

@@ -824,3 +824,31 @@ async fn dropping_run_leaves_components_running() {
     tokio::time::sleep(secs(1)).await;
     assert!(*ticks.lock().unwrap() > at_drop);
 }
+
+// Not 0.14 behaviour: there the panicking wrapper was never recorded, so run()
+// either hung or returned Ok. It is now handled like any other component panic.
+#[tokio::test(start_paused = true)]
+async fn a_panicking_info_is_reported_as_a_component_panic() {
+    struct BadInfo;
+    impl Component for BadInfo {
+        fn info(&self) -> ComponentInfo {
+            panic!("info boom")
+        }
+        async fn run(&self, _: CancellationToken) -> Result<(), MadError> {
+            Ok(())
+        }
+    }
+    let clock = Clock::new();
+    let res = mad_triggered_at(secs(5))
+        .add(stage(BadInfo).and(probe("waits", &clock, Behaviour::DrainsIn(secs(0)))))
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.at("waits cancelled"), secs(0));
+    let errors = aggregated(res.unwrap_err());
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("component panicked: ") && errors[0].contains("info boom"),
+        "{errors:?}"
+    );
+}
