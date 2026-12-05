@@ -2,13 +2,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::{MadError, PreStop};
+use crate::{GateOutcome, MadError, PreStop};
 
-use super::{
-    ABORT_SETTLE, Deadline, DeadlineReached,
-    supervisor::{Aborted, Supervisor},
-    until,
-};
+use super::{ABORT_SETTLE, Deadline, DeadlineReached, supervisor::Supervisor, until};
 
 pub(super) struct StageLimits {
     pub(super) grace: Option<Duration>,
@@ -21,12 +17,23 @@ pub(super) struct StageLimits {
 pub(super) async fn shut_down(
     supervisor: &mut Supervisor,
     stage: usize,
-    gate: Option<&dyn PreStop>,
+    gate: Option<(&dyn PreStop, &str, &mut GateOutcome)>,
     limits: StageLimits,
     deadline: &Deadline,
 ) -> Result<(), DeadlineReached> {
-    if let Some(gate) = gate {
-        hold_gate(supervisor, stage, gate, limits.gate_timeout, deadline).await?;
+    if let Some((gate, label, outcome)) = gate {
+        *outcome = hold_gate(
+            supervisor,
+            stage,
+            gate,
+            label,
+            limits.gate_timeout,
+            deadline,
+        )
+        .await;
+        if *outcome == GateOutcome::CutOff {
+            return Err(DeadlineReached);
+        }
     }
 
     if supervisor.live(stage) == 0 {
@@ -50,12 +57,13 @@ async fn hold_gate(
     supervisor: &mut Supervisor,
     stage: usize,
     gate: &dyn PreStop,
+    label: &str,
     timeout: Option<Duration>,
     deadline: &Deadline,
-) -> Result<(), DeadlineReached> {
+) -> GateOutcome {
     tracing::debug!(
         stage,
-        gate = %gate.label(),
+        gate = %label,
         "pre-stop: stage still serving before drain"
     );
     let gate_done = super::panic::caught(async { gate.wait().await });
@@ -74,31 +82,32 @@ async fn hold_gate(
     };
 
     match end {
-        GateEnd::Finished(Ok(())) => {}
+        GateEnd::Finished(Ok(())) => GateOutcome::Passed,
         GateEnd::Finished(Err(message)) => {
-            tracing::error!(stage, gate = %gate.label(), "pre-stop gate panicked: {message}");
+            tracing::error!(stage, gate = %label, "pre-stop gate panicked: {message}");
             supervisor.record_error(MadError::RunError {
                 run: anyhow::anyhow!("pre-stop gate panicked: {message}"),
             });
+            GateOutcome::Panicked
         }
         GateEnd::TimedOut => {
             tracing::warn!(
                 stage,
-                gate = %gate.label(),
+                gate = %label,
                 timeout = ?timeout,
                 "pre-stop gate timed out; draining the stage"
             );
+            GateOutcome::TimedOut
         }
         GateEnd::Deadline => {
             tracing::warn!(
                 stage,
-                gate = %gate.label(),
+                gate = %label,
                 "shutdown deadline reached during the pre-stop gate"
             );
-            return Err(DeadlineReached);
+            GateOutcome::CutOff
         }
     }
-    Ok(())
 }
 
 async fn drain(
@@ -149,7 +158,7 @@ async fn abort(
         }
     }
 
-    let (abandoned, aborted) = split_abandoned(supervisor, &aborted);
+    let (abandoned, aborted) = supervisor.split_abandoned(&aborted);
     tracing::warn!(
         stage,
         grace = ?grace,
@@ -158,18 +167,4 @@ async fn abort(
         "stage drain grace elapsed; aborted the components still running"
     );
     Ok(())
-}
-
-/// Splits aborted components into those still running (abandoned: blocking
-/// their worker thread, so the abort cannot take effect) and those that unwound.
-pub(super) fn split_abandoned<'a>(
-    supervisor: &Supervisor,
-    aborted: &'a [Aborted],
-) -> (Vec<&'a str>, Vec<&'a str>) {
-    let (abandoned, unwound): (Vec<_>, Vec<_>) =
-        aborted.iter().partition(|a| supervisor.is_live(a));
-    (
-        abandoned.into_iter().map(Aborted::name).collect(),
-        unwound.into_iter().map(Aborted::name).collect(),
-    )
 }

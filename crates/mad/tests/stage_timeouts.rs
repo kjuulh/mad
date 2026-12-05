@@ -9,7 +9,9 @@ mod support;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use notmad::{Component, ComponentInfo, Mad, MadError, stage};
+use notmad::{
+    Component, ComponentInfo, ComponentOutcome, GateOutcome, Mad, MadError, RunReport, stage,
+};
 use tokio_util::sync::CancellationToken;
 use tracing_test::traced_test;
 
@@ -511,7 +513,7 @@ async fn blocking_component_is_abandoned_and_next_stage_proceeds() {
                     Ok(())
                 }
             })
-            .run(),
+            .run_with_report(),
     )
     .await;
 
@@ -520,7 +522,12 @@ async fn blocking_component_is_abandoned_and_next_stage_proceeds() {
     // Assert before releasing, so the blocked worker is released whatever
     // fails; dropping the runtime would otherwise wait on it forever.
     let checks = std::panic::catch_unwind(|| {
-        assert!(matches!(res, Ok(Ok(()))), "{res:?}");
+        let report = res.as_ref().expect("run_with_report() returned in time");
+        assert!(report.result.is_ok(), "{report:?}");
+        let blocker = &report.components[0];
+        assert_eq!(blocker.name, "blocker");
+        assert_eq!(blocker.outcome, ComponentOutcome::Abandoned);
+        assert_eq!(report.components[1].outcome, ComponentOutcome::Aborted);
         let next_at = next_at.expect("the next stage was cancelled");
         assert!(next_at >= millis(10) + millis(50) + SETTLE, "{next_at:?}");
         assert!(next_at < secs(2), "{next_at:?}");
@@ -622,35 +629,7 @@ async fn random_configs_stay_within_the_sum() {
     for case in 0..200 {
         let (stages, deadline) = random_config(&mut rng);
         let clock = Clock::new();
-        let mut mad = mad_triggered_at_start();
-        if let Some(d) = deadline {
-            mad.shutdown_deadline(d);
-        }
-        let mut names = Vec::new();
-        for (i, config) in stages.iter().enumerate() {
-            let mut members = config.members.iter().enumerate().map(|(j, m)| {
-                let name: &'static str = Box::leak(format!("s{i}c{j}").into_boxed_str());
-                let behaviour = m.map_or(Behaviour::Hangs, Behaviour::DrainsIn);
-                probe(name, &clock, behaviour)
-            });
-            let mut built = stage(members.next().unwrap());
-            for member in members {
-                built = built.and(member);
-            }
-            built = built.cancellation(config.grace);
-            if let Some(gate) = config.gate {
-                built = built.drain_after(gate);
-            }
-            if let Some(limit) = config.gate_timeout {
-                built = built.pre_stop_timeout(limit);
-            }
-            mad.add(built);
-            names.push(
-                (0..config.members.len())
-                    .map(|j| format!("s{i}c{j}"))
-                    .collect::<Vec<_>>(),
-            );
-        }
+        let (mut mad, names) = build_random(&stages, deadline, &clock);
 
         mad.run_bounded().await.unwrap();
         let elapsed = clock.now();
@@ -675,11 +654,88 @@ async fn random_configs_stay_within_the_sum() {
         } else {
             assert_stages_stop_in_order(&clock, &names, &context);
         }
+
+        // The same configuration again, through run_with_report.
+        let (mut mad, _) = build_random(&stages, deadline, &Clock::new());
+        let report = mad.run_report_bounded().await;
+        assert!(report.result.is_ok(), "{context}");
+        assert_eq!(report.deadline_reached, deadline_fired, "{context}");
+        if !deadline_fired {
+            assert_report_matches_the_model(&report, &stages, &context);
+        }
     }
     assert!(
         (20..180).contains(&fired),
         "the seed covers both endings: {fired}"
     );
+}
+
+fn build_random(
+    stages: &[StageConfig],
+    deadline: Option<Duration>,
+    clock: &Clock,
+) -> (Mad, Vec<Vec<String>>) {
+    let mut mad = mad_triggered_at_start();
+    if let Some(d) = deadline {
+        mad.shutdown_deadline(d);
+    }
+    let mut names = Vec::new();
+    for (i, config) in stages.iter().enumerate() {
+        let mut members = config.members.iter().enumerate().map(|(j, m)| {
+            let name: &'static str = Box::leak(format!("s{i}c{j}").into_boxed_str());
+            let behaviour = m.map_or(Behaviour::Hangs, Behaviour::DrainsIn);
+            probe(name, clock, behaviour)
+        });
+        let mut built = stage(members.next().unwrap());
+        for member in members {
+            built = built.and(member);
+        }
+        built = built.cancellation(config.grace);
+        if let Some(gate) = config.gate {
+            built = built.drain_after(gate);
+        }
+        if let Some(limit) = config.gate_timeout {
+            built = built.pre_stop_timeout(limit);
+        }
+        mad.add(built);
+        names.push(
+            (0..config.members.len())
+                .map(|j| format!("s{i}c{j}"))
+                .collect::<Vec<_>>(),
+        );
+    }
+    (mad, names)
+}
+
+/// Without the deadline every outcome follows from the configuration alone:
+/// a member drains if it finishes within its grace and is aborted otherwise,
+/// and a gate passes if it finishes within its timeout.
+fn assert_report_matches_the_model(report: &RunReport, stages: &[StageConfig], context: &str) {
+    let expected: Vec<ComponentOutcome> = stages
+        .iter()
+        .flat_map(|s| {
+            s.members.iter().map(|m| match (m, s.grace) {
+                (Some(d), Some(grace)) if *d > grace => ComponentOutcome::Aborted,
+                (Some(_), _) => ComponentOutcome::Drained,
+                (None, _) => ComponentOutcome::Aborted,
+            })
+        })
+        .collect();
+    let got: Vec<_> = report.components.iter().map(|c| c.outcome).collect();
+    assert_eq!(got, expected, "{context}");
+
+    let expected: Vec<GateOutcome> = stages
+        .iter()
+        .filter_map(|s| {
+            let gate = s.gate?;
+            Some(match s.gate_timeout {
+                Some(limit) if limit < gate => GateOutcome::TimedOut,
+                _ => GateOutcome::Passed,
+            })
+        })
+        .collect();
+    let got: Vec<_> = report.gates.iter().map(|g| g.outcome).collect();
+    assert_eq!(got, expected, "{context}");
 }
 
 /// No stage's components are cancelled before every component of the stage

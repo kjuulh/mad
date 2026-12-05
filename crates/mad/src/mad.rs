@@ -8,8 +8,9 @@ use crate::component::ClosureComponent;
 use crate::runtime::{self, CloseBudget, Deadline, Limits, Shutdown, Triggers};
 use crate::waiter::Waiter;
 use crate::{
-    AggregateError, IntoComponent, IntoStage, MadError, SharedComponent, Stage, Topology,
-    TopologyStage,
+    AggregateError, CloseOutcome, ComponentInfo, ComponentOutcome, ComponentReport, Ended,
+    GateOutcome, GateReport, IntoComponent, IntoStage, MadError, RunReport, SharedComponent, Stage,
+    Topology, TopologyStage,
 };
 
 /// The main lifecycle manager for running multiple components.
@@ -397,10 +398,15 @@ impl Mad {
             .flat_map(|s| &s.components)
             .map(|c| c.info().to_string())
             .collect();
-        self.topology_named(&names)
+        let labels: Vec<_> = self
+            .stages
+            .iter()
+            .map(|s| s.pre_stop.as_ref().map(|p| p.label()))
+            .collect();
+        self.topology_named(&names, &labels)
     }
 
-    fn topology_named(&self, names: &[String]) -> Topology {
+    fn topology_named(&self, names: &[String], labels: &[Option<String>]) -> Topology {
         let mut names = names.iter().cloned();
         Topology {
             stages: self
@@ -409,7 +415,7 @@ impl Mad {
                 .enumerate()
                 .map(|(index, stage)| TopologyStage {
                     index,
-                    pre_stop: stage.pre_stop.as_ref().map(|p| p.label()),
+                    pre_stop: labels[index].clone(),
                     components: names.by_ref().take(stage.components.len()).collect(),
                     grace: stage.grace.unwrap_or(self.should_cancel),
                     grace_overridden: stage.grace.is_some(),
@@ -467,6 +473,47 @@ impl Mad {
     /// # }
     /// ```
     pub async fn run(&mut self) -> Result<(), MadError> {
+        self.run_with_report().await.into_result()
+    }
+
+    /// Runs exactly as [`Mad::run`] does, and reports what happened: why the
+    /// run ended, how each component's `run()` and `close()` ended, how each
+    /// pre-stop gate ended, and whether the deadline cut anything short. Use it
+    /// when aborted or abandoned components, or a deadline that fired, should
+    /// change what the process does (an exit code, an alert); `run` only logs
+    /// them.
+    ///
+    /// [`RunReport::result`](crate::RunReport::result) is what `run` would
+    /// have returned, and [`RunReport::is_clean`](crate::RunReport::is_clean)
+    /// says whether shutdown went as planned.
+    ///
+    /// ```rust
+    /// # use notmad::{Component, ComponentInfo, ComponentOutcome, Ended, Mad, MadError, stage};
+    /// # use std::time::Duration;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # struct Hangs;
+    /// # impl Component for Hangs {
+    /// #     fn info(&self) -> ComponentInfo { "flusher".into() }
+    /// #     async fn run(&self, _: CancellationToken) -> Result<(), MadError> {
+    /// #         std::future::pending().await
+    /// #     }
+    /// # }
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
+    /// #     .build().unwrap().block_on(async {
+    /// let report = Mad::builder()
+    /// #   .signals(false).shutdown_on_future(std::future::ready(()))
+    ///     .add(stage(Hangs).cancellation(Some(Duration::from_secs(5))))
+    ///     .run_with_report()
+    ///     .await;
+    ///
+    /// assert!(report.result.is_ok()); // an abort is not an error...
+    /// assert!(!report.is_clean()); // ...but it is not a clean shutdown
+    /// assert_eq!(report.ended, Ended::ShutdownRequested);
+    /// assert_eq!(report.components[0].name, "flusher");
+    /// assert_eq!(report.components[0].outcome, ComponentOutcome::Aborted);
+    /// # });
+    /// ```
+    pub async fn run_with_report(&mut self) -> RunReport {
         tracing::info!("running mad setup");
 
         let components: Vec<SharedComponent> = self
@@ -474,13 +521,45 @@ impl Mad {
             .iter()
             .flat_map(|s| s.components.iter().cloned())
             .collect();
-        let names = component_names(&self.stages)?;
-        tracing::debug!("shutdown topology:\n{}", self.topology_named(&names));
+        let stage_of: Vec<usize> = self
+            .stages
+            .iter()
+            .enumerate()
+            .flat_map(|(index, s)| std::iter::repeat_n(index, s.components.len()))
+            .collect();
+        let gates: Vec<Option<GateOutcome>> = self
+            .stages
+            .iter()
+            .map(|s| s.pre_stop.as_ref().map(|_| GateOutcome::Skipped))
+            .collect();
+        let labels = gate_labels(&self.stages);
+        let not_started = |names: &[String], result, ended| {
+            report(
+                &labels,
+                result,
+                ended,
+                names,
+                &stage_of,
+                vec![ComponentOutcome::NotStarted; names.len()],
+                vec![CloseOutcome::NotSetUp; names.len()],
+                gates.clone(),
+                false,
+            )
+        };
+
+        let (names, failed) = component_names(&self.stages);
+        if let Some(error) = failed {
+            return not_started(&names, Err(error), Ended::SetupFailed);
+        }
+        tracing::debug!(
+            "shutdown topology:\n{}",
+            self.topology_named(&names, &labels)
+        );
 
         if components.is_empty() {
             tracing::debug!("no components to run");
             tracing::info!("mad is closed down");
-            return Ok(());
+            return not_started(&names, Ok(()), Ended::NoComponents);
         }
 
         let triggers = Triggers {
@@ -488,11 +567,16 @@ impl Mad {
             token: self.external_shutdown.clone(),
             future: self.external_shutdown_task.take(),
         };
-        let (trigger, watchers) = triggers.install().map_err(|e| {
-            MadError::Inner(anyhow::anyhow!("install the shutdown signal handlers: {e}"))
-        })?;
+        let (trigger, watchers) = match triggers.install() {
+            Ok(installed) => installed,
+            Err(e) => {
+                let error =
+                    MadError::Inner(anyhow::anyhow!("install the shutdown signal handlers: {e}"));
+                return not_started(&names, Err(error), Ended::SetupFailed);
+            }
+        };
 
-        let (run_result, set_up, budget, stoppable) =
+        let (shutdown, set_up, stoppable) =
             match setup_components(&components, &names, &trigger, self.shutdown_deadline).await {
                 Startup::Ready => {
                     tracing::debug!("running components");
@@ -500,16 +584,28 @@ impl Mad {
                         grace: self.should_cancel,
                         deadline: self.shutdown_deadline,
                     };
-                    let Shutdown { result, close } =
-                        runtime::run(&self.stages, &names, limits, &trigger).await;
-                    (result, components.len(), close, false)
+                    let shutdown =
+                        runtime::run(&self.stages, &names, &labels, limits, &trigger).await;
+                    (shutdown, components.len(), false)
                 }
                 Startup::Stopped {
                     result,
                     set_up,
                     close,
+                    ended,
                     stoppable,
-                } => (result, set_up, close, stoppable),
+                } => (
+                    Shutdown {
+                        result,
+                        close,
+                        ended,
+                        outcomes: vec![ComponentOutcome::NotStarted; components.len()],
+                        gates: gates.clone(),
+                        deadline_reached: false,
+                    },
+                    set_up,
+                    stoppable,
+                ),
             };
         let watchers = if stoppable {
             Some(watchers)
@@ -517,24 +613,82 @@ impl Mad {
             drop(watchers);
             None
         };
-        let close_result = close_components(
+        let Closed {
+            result: close_result,
+            mut outcomes,
+            deadline_reached,
+        } = close_components(
             &components[..set_up],
             &names,
-            budget,
+            shutdown.close,
             stoppable.then_some(&trigger),
         )
         .await;
         drop(watchers);
+        outcomes.resize(components.len(), CloseOutcome::NotSetUp);
 
         tracing::info!("mad is closed down");
-        match (run_result, close_result) {
+        let result = match (shutdown.result, close_result) {
             (Err(run), Err(close)) => Err(MadError::AggregateError(AggregateError::new(vec![
                 run, close,
             ]))),
             (Ok(()), Ok(())) => Ok(()),
             (Ok(()), Err(close)) => Err(close),
             (Err(run), Ok(())) => Err(run),
-        }
+        };
+        report(
+            &labels,
+            result,
+            shutdown.ended,
+            &names,
+            &stage_of,
+            shutdown.outcomes,
+            outcomes,
+            shutdown.gates,
+            shutdown.deadline_reached || deadline_reached,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report(
+    labels: &[Option<String>],
+    result: Result<(), MadError>,
+    ended: Ended,
+    names: &[String],
+    stage_of: &[usize],
+    outcomes: Vec<ComponentOutcome>,
+    closes: Vec<CloseOutcome>,
+    gates: Vec<Option<GateOutcome>>,
+    deadline_reached: bool,
+) -> RunReport {
+    RunReport {
+        result,
+        ended,
+        components: names
+            .iter()
+            .zip(stage_of)
+            .zip(outcomes.into_iter().zip(closes))
+            .map(|((name, &stage), (outcome, close))| ComponentReport {
+                name: name.clone(),
+                stage,
+                outcome,
+                close,
+            })
+            .collect(),
+        gates: labels
+            .iter()
+            .zip(gates)
+            .enumerate()
+            .filter_map(|(stage, (label, outcome))| {
+                Some(GateReport {
+                    stage,
+                    label: label.clone()?,
+                    outcome: outcome?,
+                })
+            })
+            .collect(),
+        deadline_reached,
     }
 }
 
@@ -544,6 +698,7 @@ enum Startup {
         result: Result<(), MadError>,
         set_up: usize,
         close: CloseBudget,
+        ended: Ended,
         /// No trigger has fired yet and nothing bounds the close, so a
         /// trigger during it is the first request to stop and ends it.
         stoppable: bool,
@@ -553,24 +708,56 @@ enum Startup {
 /// Every name up front, so no later log line or warning calls a user's
 /// `info()` again: a panicking one would otherwise unwind out of `run()`
 /// whenever that log level is enabled.
-fn component_names(stages: &[Stage]) -> Result<Vec<String>, MadError> {
+///
+/// After a panic the remaining components are not asked; the report names
+/// them, and the one that panicked, `unknown`.
+fn component_names(stages: &[Stage]) -> (Vec<String>, Option<MadError>) {
     let mut names = Vec::new();
+    let mut failed = None;
     for (stage, members) in stages.iter().enumerate() {
         for (member, comp) in members.components.iter().enumerate() {
-            let name = std::panic::catch_unwind(AssertUnwindSafe(|| comp.info().to_string()))
-                .map_err(|panic| {
+            if failed.is_some() {
+                names.push(ComponentInfo::default().to_string());
+                continue;
+            }
+            match std::panic::catch_unwind(AssertUnwindSafe(|| comp.info().to_string())) {
+                Ok(name) => names.push(name),
+                Err(panic) => {
                     let message = runtime::panic::message(panic.as_ref());
                     tracing::error!(stage, member, "component info() panicked: {message}");
-                    MadError::RunError {
+                    failed = Some(MadError::RunError {
                         run: anyhow::anyhow!(
                             "component info panicked: {message} (stage {stage}, member {member})"
                         ),
-                    }
-                })?;
-            names.push(name);
+                    });
+                    names.push(ComponentInfo::default().to_string());
+                }
+            }
         }
     }
-    Ok(names)
+    (names, failed)
+}
+
+/// Every gate's label up front, for the same reason as the names: `label()`
+/// is user code, and the report needs it even when no log line is enabled.
+/// A panicking one is logged and replaced by the default label.
+fn gate_labels(stages: &[Stage]) -> Vec<Option<String>> {
+    stages
+        .iter()
+        .enumerate()
+        .map(|(stage, s)| {
+            let gate = s.pre_stop.as_ref()?;
+            Some(
+                std::panic::catch_unwind(AssertUnwindSafe(|| gate.label())).unwrap_or_else(
+                    |panic| {
+                        let message = runtime::panic::message(panic.as_ref());
+                        tracing::error!(stage, "pre-stop gate label() panicked: {message}");
+                        "pre-stop".to_string()
+                    },
+                ),
+            )
+        })
+        .collect()
 }
 
 async fn setup_components(
@@ -600,7 +787,7 @@ async fn setup_components(
             }
         };
         tracing::debug!(component = %name, "setup failed; closing the components already set up");
-        return stopped(Err(error), index, deadline);
+        return stopped(Err(error), index, deadline, Ended::SetupFailed);
     }
     if trigger.is_cancelled() {
         return interrupted(components.len(), deadline);
@@ -615,18 +802,31 @@ fn interrupted(set_up: usize, deadline: Option<Duration>) -> Startup {
         set_up,
         "shutdown triggered during setup; no component was started"
     );
-    stopped(Ok(()), set_up, deadline)
+    stopped(Ok(()), set_up, deadline, Ended::TriggeredDuringSetup)
 }
 
 /// Stopping startup is a shutdown trigger like any other: the deadline
 /// counts from here.
-fn stopped(result: Result<(), MadError>, set_up: usize, deadline: Option<Duration>) -> Startup {
+fn stopped(
+    result: Result<(), MadError>,
+    set_up: usize,
+    deadline: Option<Duration>,
+    ended: Ended,
+) -> Startup {
     Startup::Stopped {
         stoppable: result.is_err() && deadline.is_none(),
         result,
         set_up,
         close: Deadline::starting_now(deadline).close_budget(),
+        ended,
     }
+}
+
+struct Closed {
+    result: Result<(), MadError>,
+    /// One per component passed in, in the same order.
+    outcomes: Vec<CloseOutcome>,
+    deadline_reached: bool,
 }
 
 async fn close_components(
@@ -634,22 +834,28 @@ async fn close_components(
     names: &[String],
     budget: CloseBudget,
     stop: Option<&CancellationToken>,
-) -> Result<(), MadError> {
+) -> Closed {
     tracing::debug!("closing components");
 
     let not_closed = |from: usize| -> &[String] { &names[from..components.len()] };
+    let mut outcomes = vec![CloseOutcome::Skipped; components.len()];
     let until = match budget {
         CloseBudget::Skip => {
             tracing::warn!(
                 not_closed = ?not_closed(0),
                 "shutdown deadline reached; close() skipped"
             );
-            return Ok(());
+            return Closed {
+                result: Ok(()),
+                outcomes,
+                deadline_reached: true,
+            };
         }
         CloseBudget::Until(at) => Some(at),
         CloseBudget::Unbounded => None,
     };
 
+    let mut deadline_reached = false;
     let mut errors = Vec::new();
     for (index, (comp, name)) in components.iter().zip(names).enumerate() {
         tracing::trace!(component = %name, "mad closing");
@@ -666,6 +872,7 @@ async fn close_components(
                 None => std::future::pending().await,
             }
         };
+        let stopped_already = stop.is_some_and(CancellationToken::is_cancelled);
         let closed = tokio::select! {
             biased;
             () = stopped => {
@@ -673,6 +880,9 @@ async fn close_components(
                     not_closed = ?not_closed(index),
                     "shutdown requested during close() after a setup failure; the rest are not closed"
                 );
+                if !stopped_already {
+                    outcomes[index] = CloseOutcome::CutOff;
+                }
                 break;
             }
             closed = close => closed,
@@ -682,27 +892,38 @@ async fn close_components(
                 not_closed = ?not_closed(index),
                 "shutdown deadline reached during close(); the rest are not closed"
             );
+            outcomes[index] = CloseOutcome::CutOff;
+            deadline_reached = true;
             break;
         };
-        let closed = closed.map_err(|message| {
-            tracing::error!(component = %name, "close() panicked: {message}");
-            MadError::RunError {
-                run: anyhow::anyhow!("component close panicked: {message}"),
-            }
-        });
-        match closed.and_then(|closed| closed) {
-            Ok(()) | Err(MadError::CloseNotDefined) => {}
+        outcomes[index] = match closed {
+            Ok(Ok(()) | Err(MadError::CloseNotDefined)) => CloseOutcome::Closed,
             // One component failing to close is no reason to leave the
             // others' connections and files open.
-            Err(e) => errors.push(e),
-        }
+            Ok(Err(e)) => {
+                errors.push(e);
+                CloseOutcome::Failed
+            }
+            Err(message) => {
+                tracing::error!(component = %name, "close() panicked: {message}");
+                errors.push(MadError::RunError {
+                    run: anyhow::anyhow!("component close panicked: {message}"),
+                });
+                CloseOutcome::Panicked
+            }
+        };
     }
 
     tracing::debug!("closed components");
 
-    match errors.len() {
+    let result = match errors.len() {
         0 => Ok(()),
         1 => Err(errors.remove(0)),
         _ => Err(MadError::AggregateError(AggregateError::new(errors))),
+    };
+    Closed {
+        result,
+        outcomes,
+        deadline_reached,
     }
 }

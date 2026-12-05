@@ -27,7 +27,7 @@ Decision 0001 left two startup gaps as known follow-ups (its design's §14):
   - SIGTERM or Ctrl-C during setup is a graceful stop and `run()` returns `Ok`, so a typical `main` exits 0 instead of being killed by the signal;
   - a failed setup now calls `close()` on the components already set up, and can return their close errors with it;
   - failing to register the signal handlers is an error from `run()` (was a panic in the watcher task, which left signals silently unhandled).
-- `run()` returning `Ok` after a trigger during setup cannot be told apart from a normal run. The deferred public report (decision 0001, Q10) is where that would be exposed.
+- `run()` returning `Ok` after a trigger during setup cannot be told apart from a normal run. `run_with_report()` (decision 0001, Q10) tells them apart with `Ended::TriggeredDuringSetup`.
 
 ## Not claimed
 

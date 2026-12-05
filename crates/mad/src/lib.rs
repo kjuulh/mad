@@ -60,6 +60,7 @@
 mod component;
 mod error;
 mod mad;
+mod report;
 mod runtime;
 mod stage;
 mod topology;
@@ -68,5 +69,8 @@ mod waiter;
 pub use component::{Component, ComponentInfo, IntoComponent, SharedComponent};
 pub use error::{AggregateError, MadError};
 pub use mad::Mad;
+pub use report::{
+    CloseOutcome, ComponentOutcome, ComponentReport, Ended, GateOutcome, GateReport, RunReport,
+};
 pub use stage::{DrainAfter, IntoStage, PreStop, Stage, stage};
 pub use topology::{Topology, TopologyStage};

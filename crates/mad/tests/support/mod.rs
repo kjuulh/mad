@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex, mpsc::RecvTimeoutError};
 use std::time::Duration;
 
-use notmad::{Component, ComponentInfo, Mad, MadError};
+use notmad::{Component, ComponentInfo, Mad, MadError, RunReport};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -246,6 +246,7 @@ impl Probe {
 
 pub trait RunBounded {
     async fn run_bounded(&mut self) -> Result<(), MadError>;
+    async fn run_report_bounded(&mut self) -> RunReport;
 }
 
 // A shutdown that waits forever would otherwise hang the test binary; on the
@@ -264,6 +265,12 @@ impl RunBounded for Mad {
         tokio::time::timeout(secs(2 * 3600), self.run())
             .await
             .expect("run() did not return within two hours of paused time")
+    }
+
+    async fn run_report_bounded(&mut self) -> RunReport {
+        tokio::time::timeout(secs(2 * 3600), self.run_with_report())
+            .await
+            .expect("run_with_report() did not return within two hours of paused time")
     }
 }
 

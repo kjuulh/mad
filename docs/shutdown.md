@@ -71,6 +71,20 @@ These hold because every wait notmad makes races a timer, except where you chose
 | The deadline skipped a gate | `shutdown deadline reached; pre-stop gate skipped` |
 | The deadline aborted components | `shutdown deadline reached; aborted every component still running` with `aborted` and `abandoned` |
 | The deadline skipped or cut `close()` | `shutdown deadline reached; close() skipped` or `… during close(); the rest are not closed`, with `not_closed` |
+| A trigger cut `close()` after a setup failure | `shutdown requested during close() after a setup failure; the rest are not closed`, with `not_closed` |
+
+### The run report
+
+`Mad::run_with_report()` runs exactly as `run()` and returns the same facts as data, built from the same bookkeeping as the warnings above: the components a warning names as aborted or abandoned are the ones the report marks so. `RunReport::result` is what `run()` returns; `RunReport::is_clean()` is true when there is no error, no component was aborted or abandoned, no gate timed out or was cut off, and the deadline was not reached.
+
+| Field | Values |
+|---|---|
+| `ended` | `ShutdownRequested`, `ComponentReturned { name, stage }`, `SetupFailed`, `TriggeredDuringSetup`, `NoComponents` |
+| `components` (every component once, declaration order) | `outcome`: `NotStarted`, `Exited` (returned before its stage drained), `Drained`, `Failed`, `Panicked`, `Aborted`, `Abandoned`; `close`: `NotSetUp`, `Closed`, `Failed`, `Panicked`, `CutOff`, `Skipped` |
+| `gates` (one per stage with a gate, stage order) | `Passed`, `TimedOut`, `Panicked`, `CutOff`, `Skipped` |
+| `deadline_reached` | whether `shutdown_deadline` cut a gate, a drain or `close()` short |
+
+`CutOff` and `Skipped` say what happened, not why: `deadline_reached` tells a deadline from a trigger after a setup failure. A component that is abandoned stays `Abandoned` in the report even if its thread later lets it finish. Every type is `#[non_exhaustive]`, so match with a wildcard arm.
 
 ## Dropping `run()`
 
@@ -80,7 +94,7 @@ Dropping the `run()` future (for example a parent `Mad` aborting the component t
 
 - Without a deadline, a `None` grace or a gate without a timeout can wait forever.
 - `setup()` has no time limit of its own; only a trigger ends it. A `setup()` that blocks its thread without yielding cannot be dropped, so SIGTERM waits for it (before 0.15 the signal killed the process at once).
-- A trigger during setup returns `Ok`, the same as a clean run; nothing distinguishes the two.
+- A trigger during setup makes `run()` return `Ok`, the same as a clean run. `run_with_report()` tells them apart (`Ended::TriggeredDuringSetup`).
 - A signal during the `close()` calls after a normal run, or after a trigger stopped startup, is a second request to stop and is ignored. Once notmad's handlers are installed the signal no longer kills the process, so without a deadline a hung `close()` holds `run()` until the process is killed.
 - An abandoned component keeps running until the process exits. Without a deadline, `close()` is still called on it after the last stage, while its `run()` may still be executing.
 - Gates and `close()` run on `run()`'s own task. One that blocks its thread without yielding stalls `run()` itself, and no limit can cut it short, the deadline included.

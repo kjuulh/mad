@@ -8,9 +8,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{MadError, Stage};
+use crate::{ComponentOutcome, Ended, GateOutcome, MadError, Stage};
 
-use stage::{StageLimits, split_abandoned};
+use stage::StageLimits;
 use supervisor::Supervisor;
 pub(crate) use trigger::Triggers;
 
@@ -26,6 +26,12 @@ pub(crate) struct Limits {
 pub(crate) struct Shutdown {
     pub(crate) result: Result<(), MadError>,
     pub(crate) close: CloseBudget,
+    pub(crate) ended: Ended,
+    /// Every component's, in declaration order.
+    pub(crate) outcomes: Vec<ComponentOutcome>,
+    /// One per stage; `None` for a stage without a gate.
+    pub(crate) gates: Vec<Option<GateOutcome>>,
+    pub(crate) deadline_reached: bool,
 }
 
 pub(crate) enum CloseBudget {
@@ -76,6 +82,7 @@ pub(crate) async fn until(at: Option<Instant>) {
 pub(crate) async fn run(
     stages: &[Stage],
     names: &[String],
+    labels: &[Option<String>],
     limits: Limits,
     trigger: &CancellationToken,
 ) -> Shutdown {
@@ -86,15 +93,27 @@ pub(crate) async fn run(
 
     // Any component returning on its own also starts shutdown, keeping
     // notmad's original "first one done stops the rest".
-    tokio::select! {
+    // Biased so a trigger and a completion in the same poll always report
+    // the trigger: `ended` is public data, not just a log line.
+    let ended = tokio::select! {
+        biased;
         _ = trigger.cancelled() => {
             tracing::debug!("beginning ordered shutdown (signal or external token)");
+            Ended::ShutdownRequested
         }
-        Some(_) = supervisor.next_completion() => {
+        Some(completed) = supervisor.next_completion() => {
             tracing::debug!("beginning ordered shutdown (component completed)");
+            Ended::ComponentReturned {
+                name: supervisor.name(completed.position).to_string(),
+                stage: stage_of(stages, completed.position),
+            }
         }
-    }
+    };
     let deadline = Deadline::starting_now(limits.deadline);
+    let mut gates: Vec<Option<GateOutcome>> = stages
+        .iter()
+        .map(|s| s.pre_stop.as_ref().map(|_| GateOutcome::Skipped))
+        .collect();
 
     // One stage at a time, each fully stopped before the next is asked to
     // drain, so a stage's dependencies (later stages) stay alive while it
@@ -104,37 +123,57 @@ pub(crate) async fn run(
             grace: stage.grace.unwrap_or(limits.grace),
             gate_timeout: stage.pre_stop_timeout,
         };
-        let stopped = stage::shut_down(
-            &mut supervisor,
-            index,
-            stage.pre_stop.as_deref(),
-            stage_limits,
-            &deadline,
-        )
-        .await;
+        let gate = stage
+            .pre_stop
+            .as_deref()
+            .zip(labels[index].as_deref())
+            .zip(gates[index].as_mut())
+            .map(|((gate, label), outcome)| (gate, label, outcome));
+        let stopped = stage::shut_down(&mut supervisor, index, gate, stage_limits, &deadline).await;
         if let Err(DeadlineReached) = stopped {
-            skip_later_gates(&stages[index + 1..], index + 1);
+            skip_later_gates(&labels[index + 1..], index + 1);
             abort_everything(&mut supervisor, &deadline).await;
+            let (result, outcomes) = supervisor.finish();
             return Shutdown {
-                result: supervisor.into_result(),
+                result,
                 close: CloseBudget::Skip,
+                ended,
+                outcomes,
+                gates,
+                deadline_reached: true,
             };
         }
     }
 
     tracing::debug!("ran components");
+    let (result, outcomes) = supervisor.finish();
     Shutdown {
-        result: supervisor.into_result(),
+        result,
         close: deadline.close_budget(),
+        ended,
+        outcomes,
+        gates,
+        deadline_reached: false,
     }
 }
 
-fn skip_later_gates(stages: &[Stage], first: usize) {
-    for (offset, stage) in stages.iter().enumerate() {
-        if let Some(gate) = &stage.pre_stop {
+fn stage_of(stages: &[Stage], position: usize) -> usize {
+    let mut first = 0;
+    for (index, stage) in stages.iter().enumerate() {
+        first += stage.components.len();
+        if position < first {
+            return index;
+        }
+    }
+    unreachable!("position {position} is past the last component")
+}
+
+fn skip_later_gates(labels: &[Option<String>], first: usize) {
+    for (offset, label) in labels.iter().enumerate() {
+        if let Some(gate) = label {
             tracing::warn!(
                 stage = first + offset,
-                gate = %gate.label(),
+                gate = %gate,
                 "shutdown deadline reached; pre-stop gate skipped"
             );
         }
@@ -156,7 +195,7 @@ async fn abort_everything(supervisor: &mut Supervisor, deadline: &Deadline) {
         }
     }
 
-    let (abandoned, aborted) = split_abandoned(supervisor, &aborted);
+    let (abandoned, aborted) = supervisor.split_abandoned(&aborted);
     tracing::warn!(
         aborted = ?aborted,
         abandoned = ?abandoned,

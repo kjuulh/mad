@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Mad::run_with_report()`: runs exactly as `run()` and returns a `RunReport`
+  with `run()`'s result, why the run ended (`Ended`), every component's
+  outcome (`Exited`, `Drained`, `Failed`, `Panicked`, `Aborted`, `Abandoned`,
+  `NotStarted`) and `close()` outcome, every gate's outcome, whether the
+  deadline cut anything short, and `is_clean()`. It is how a process can act
+  on what `run()` only logs (aborted or abandoned components, a deadline that
+  fired), and tells a trigger during setup apart from a clean run. All new
+  types are `#[non_exhaustive]`.
 - Per-stage shutdown limits, all optional, with defaults that keep 0.14's timing:
   - `Stage::cancellation(Option<Duration>)`: the stage's own grace. A stage
     without it inherits `Mad::cancellation`, as before; `None` waits forever.

@@ -41,6 +41,6 @@ shutdown deadline reached; aborted every component still running aborted=[..] ab
 shutdown deadline reached; close() skipped not_closed=[..]
 ```
 
-The [reference](../shutdown.md#reporting) lists every one.
+The [reference](../shutdown.md#reporting) lists every one. To act on them in code (an exit code, an alert), call `run_with_report()` instead of `run()` and read `deadline_reached`, `is_clean()` and the per-component outcomes.
 
 Seeing these in production means the plan did not fit the deadline. Bound what was unbounded (give the gate a timeout, give a `None` grace a value), or shorten a stage's grace. If the work really needs more time, raise the platform's kill deadline and `shutdown_deadline` together. Run [`examples/shutdown_timeouts`](../../crates/mad/examples/shutdown_timeouts/main.rs) to watch each limit fire.
