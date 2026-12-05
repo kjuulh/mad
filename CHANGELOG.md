@@ -108,7 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shutdown can take longer: a gate on a stage whose components have already returned,
   or return while it waits, now runs for its full configured length, including after a
   component crash (e.g. an ingress stage's `drain_after` window after its server
-  died). There is no opt-out in 0.14.1; `Stage::pre_stop_timeout` arrives in 0.15.
+  died). Bound it with `Stage::pre_stop_timeout` if that is unwanted.
 - `Mad::run` returns `Err` (not a panic) when a pre-stop gate panics:
   `RunError("pre-stop gate panicked: …")`, alongside any component errors.
 - Log targets are now module paths under `notmad::` (for example
