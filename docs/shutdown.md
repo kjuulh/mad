@@ -14,7 +14,7 @@ From T0, stages shut down one at a time in declaration order. Each stage goes th
 | Drain | The stage's cancellation token is cancelled. | Every component of the stage has returned, or its grace has passed. |
 | Abort | Each component still running is aborted, so it is dropped at its next `.await`. | Every aborted component has unwound, or 100 ms (`ABORT_SETTLE`) has passed. Components still running then are **abandoned**: they block their thread, and notmad cannot stop them. |
 
-Then the next stage starts. After the last stage, `close()` runs on every component in declaration order.
+Then the next stage starts. After the last stage, `close()` runs on every component in declaration order, continuing past any that fail.
 
 ## Limits
 

@@ -316,6 +316,23 @@ async fn deadline_cuts_a_running_close_at_exactly_the_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn deadline_cut_close_still_reports_earlier_close_errors() {
+    let clock = Clock::new();
+    let res = mad_triggered_at_start()
+        .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))).failing_close())
+        .add(probe("slow", &clock, Behaviour::DrainsIn(secs(0))).closing_in(secs(60)))
+        .shutdown_deadline(secs(10))
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.now(), secs(10));
+    match res.unwrap_err() {
+        MadError::Inner(e) => assert_eq!(e.to_string(), "a close failed"),
+        other => panic!("expected the close error itself, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn deadline_not_reached_changes_nothing() {
     let clock = Clock::new();
     mad_triggered_at_start()

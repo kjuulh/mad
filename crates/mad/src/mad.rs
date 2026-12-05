@@ -527,6 +527,7 @@ impl Mad {
             CloseBudget::Unbounded => None,
         };
 
+        let mut errors = Vec::new();
         for (index, comp) in components.iter().enumerate() {
             tracing::trace!(component = %comp.info(), "mad closing");
             let closed = match until {
@@ -537,19 +538,25 @@ impl Mad {
                             not_closed = ?not_closed(index),
                             "shutdown deadline reached during close(); the rest are not closed"
                         );
-                        return Ok(());
+                        break;
                     }
                 },
                 None => comp.close().await,
             };
             match closed {
                 Ok(_) | Err(MadError::CloseNotDefined) => {}
-                Err(e) => return Err(e),
+                // One component failing to close is no reason to leave the
+                // others' connections and files open.
+                Err(e) => errors.push(e),
             };
         }
 
         tracing::debug!("closed components");
 
-        Ok(())
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => Err(MadError::AggregateError(AggregateError::new(errors))),
+        }
     }
 }

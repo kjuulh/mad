@@ -563,21 +563,43 @@ async fn close_runs_in_declaration_order_after_all_stages() {
     assert_eq!(clock.at("c stopped"), secs(3));
 }
 
-// Known-wrong 0.14 behaviour: one failing close skips the rest.
+// Flipped by "fix(shutdown): close every component even after one close()
+// fails". 0.14 stopped at b's error and never closed c or d.
 #[tokio::test(start_paused = true)]
-async fn close_stops_at_first_error() {
+async fn close_continues_past_errors_and_aggregates_them() {
     let clock = Clock::new();
     let res = mad_triggered_at_start()
         .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))))
         .add(probe("b", &clock, Behaviour::DrainsIn(secs(0))).failing_close())
         .add(probe("c", &clock, Behaviour::DrainsIn(secs(0))).failing_close())
+        .add(probe("d", &clock, Behaviour::DrainsIn(secs(0))))
+        .run_bounded()
+        .await;
+
+    assert!(
+        ["a", "b", "c", "d"]
+            .iter()
+            .all(|n| clock.saw(&format!("{n} closed")))
+    );
+    assert_eq!(
+        aggregated(res.unwrap_err()),
+        vec!["b close failed", "c close failed"]
+    );
+}
+
+// A single close error is returned as itself, as in 0.14.
+#[tokio::test(start_paused = true)]
+async fn one_close_error_is_returned_unwrapped() {
+    let clock = Clock::new();
+    let res = mad_triggered_at_start()
+        .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))).failing_close())
+        .add(probe("b", &clock, Behaviour::DrainsIn(secs(0))))
         .run_bounded()
         .await;
 
     assert!(clock.saw("b closed"));
-    assert!(!clock.saw("c closed"), "{:?}", clock.names());
     match res.unwrap_err() {
-        MadError::Inner(e) => assert_eq!(e.to_string(), "b close failed"),
+        MadError::Inner(e) => assert_eq!(e.to_string(), "a close failed"),
         other => panic!("expected the close error itself, got {other:?}"),
     }
 }

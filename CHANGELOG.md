@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the deadline skipped. See `docs/shutdown.md`.
 
 ### Fixed
+- `close()` runs on every component even when an earlier one fails. Before, the
+  first failing `close()` skipped every component after it. A single close error
+  is returned as before; several are returned together as an `AggregateError`.
 - A stage's pre-stop gate now always runs once shutdown reaches the stage. Before, it
   was skipped when every component of the stage had already returned, and abandoned
   as soon as the stage emptied during the gate (or every component in every stage had
