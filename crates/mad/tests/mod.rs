@@ -5,6 +5,22 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing_test::traced_test;
 
+/// These tests run on the real clock, so a shutdown that never finishes would
+/// hang the binary; failing after this long lets the rest of the suite report.
+const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+trait RunWithin {
+    async fn run_within(&mut self) -> Result<(), MadError>;
+}
+
+impl RunWithin for Mad {
+    async fn run_within(&mut self) -> Result<(), MadError> {
+        tokio::time::timeout(BOUND, self.run())
+            .await
+            .expect("run() did not return within the bound")
+    }
+}
+
 struct NeverEndingRun {}
 
 impl Component for NeverEndingRun {
@@ -81,7 +97,7 @@ async fn test_can_run_components() -> anyhow::Result<()> {
         .add(NeverEndingRun {})
         .add(NeverEndingRun {})
         .add(NeverEndingRun {})
-        .run()
+        .run_within()
         .await?;
 
     Ok(())
@@ -120,7 +136,7 @@ async fn test_can_shutdown_gracefully() -> anyhow::Result<()> {
 
             Ok(())
         })
-        .run()
+        .run_within()
         .await?;
 
     let check = check
@@ -149,7 +165,7 @@ async fn test_component_panics_shutdowns_cleanly() -> anyhow::Result<()> {
 
             Ok(())
         })
-        .run()
+        .run_within()
         .await;
 
     let err_content = res.unwrap_err().to_string();
@@ -232,7 +248,7 @@ async fn shuts_down_stages_in_declaration_order() -> anyhow::Result<()> {
         })
         // Generous per-stage grace so nothing is force-stopped.
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     let order = order.lock().await;
@@ -296,7 +312,7 @@ async fn drains_stages_in_strict_declaration_order() -> anyhow::Result<()> {
             Ok(())
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     assert_eq!(
@@ -369,7 +385,7 @@ async fn stage_members_drain_in_parallel_and_next_waits_for_all() -> anyhow::Res
             Ok(())
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     assert!(
@@ -418,7 +434,7 @@ async fn unresponsive_stage_is_forced_then_next_proceeds() -> anyhow::Result<()>
             Ok(())
         })
         .cancellation(Some(std::time::Duration::from_millis(200))) // per-stage grace
-        .run()
+        .run_within()
         .await?;
     let elapsed = start.elapsed();
 
@@ -608,7 +624,7 @@ async fn alb_load_ordered_shutdown_drops_no_inflight_request() -> anyhow::Result
             Ok(())
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     stop.store(true, Ordering::SeqCst);
@@ -696,7 +712,7 @@ async fn drain_after_gate_keeps_stage_serving_then_drains_in_order() -> anyhow::
             Ok(())
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     let edge = edge_at.lock().await.expect("edge drained");
@@ -752,7 +768,7 @@ async fn pre_stop_accepts_a_custom_async_gate() -> anyhow::Result<()> {
             Ok(())
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     let edge = edge_at.lock().await.expect("edge drained");
@@ -801,7 +817,7 @@ async fn external_shutdown_token_drives_ordered_shutdown() -> anyhow::Result<()>
             drained: drained.clone(),
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     assert!(
@@ -844,7 +860,7 @@ async fn external_shutdown_future_drives_ordered_shutdown() -> anyhow::Result<()
             drained: drained.clone(),
         })
         .cancellation(Some(std::time::Duration::from_secs(5)))
-        .run()
+        .run_within()
         .await?;
 
     assert!(

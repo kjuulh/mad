@@ -261,9 +261,9 @@ impl RunBounded for Mad {
                 std::process::abort();
             }
         });
-        tokio::time::timeout(secs(24 * 3600), self.run())
+        tokio::time::timeout(secs(2 * 3600), self.run())
             .await
-            .expect("run() did not return within a day of paused time")
+            .expect("run() did not return within two hours of paused time")
     }
 }
 
