@@ -103,10 +103,17 @@ pub trait Component: Send + Sync + 'static {
     ///
     /// Returns `MadError::SetupNotDefined` which is handled gracefully.
     ///
+    /// `setup()` runs on every component in declaration order, after the
+    /// shutdown triggers are installed. If a trigger fires while it runs,
+    /// its future is dropped at the next `.await` and `close()` is not called
+    /// on this component, so keep it cancel-safe or idempotent.
+    ///
     /// # Errors
     ///
-    /// If setup fails with an error other than `SetupNotDefined`,
-    /// the entire application will stop before any components start running.
+    /// If setup fails with an error other than `SetupNotDefined`, no
+    /// component runs: `close()` is called on the components whose `setup()`
+    /// finished (in declaration order, not on this one), and
+    /// [`Mad::run`](crate::Mad::run) returns the error.
     fn setup(&self) -> impl Future<Output = Result<(), MadError>> + Send + '_ {
         async { Err(MadError::SetupNotDefined) }
     }

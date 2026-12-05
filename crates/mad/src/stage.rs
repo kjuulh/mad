@@ -110,11 +110,9 @@ impl Stage {
     /// # let (http, flusher) = (Hangs, Hangs);
     /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
     /// #     .build().unwrap().block_on(async {
-    /// # let stop = CancellationToken::new();
-    /// # stop.cancel();
     /// let started = tokio::time::Instant::now();
     /// Mad::builder()
-    /// #   .signals(false).shutdown_on(stop)
+    /// #   .signals(false).shutdown_on_future(std::future::ready(()))
     ///     .cancellation(Some(Duration::from_secs(5)))
     ///     // Ingress gets the global 5 s; the buffer flush gets 30 s.
     ///     .add(http)
@@ -152,11 +150,9 @@ impl Stage {
     /// # }
     /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
     /// #     .build().unwrap().block_on(async {
-    /// # let stop = CancellationToken::new();
-    /// # stop.cancel();
     /// let started = tokio::time::Instant::now();
     /// Mad::builder()
-    /// #   .signals(false).shutdown_on(stop)
+    /// #   .signals(false).shutdown_on_future(std::future::ready(()))
     ///     .add(
     ///         stage(Http)
     ///             // A gate that waits on something that never finishes...

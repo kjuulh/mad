@@ -491,15 +491,13 @@ async fn blocking_component_is_abandoned_and_next_stage_proceeds() {
     let (release, blocked) = mpsc::channel::<()>();
     let next_cancelled = Arc::new(Mutex::new(None));
     let seen = next_cancelled.clone();
-    let stop = CancellationToken::new();
-    stop.cancel();
     let started = std::time::Instant::now();
 
     let res = tokio::time::timeout(
         secs(5),
         Mad::builder()
             .signals(false)
-            .shutdown_on(stop)
+            .shutdown_on_future(tokio::time::sleep(millis(10)))
             .add(
                 stage(BlocksThread(Mutex::new(blocked)))
                     .and_fn(|_ignored| std::future::pending())
@@ -524,7 +522,7 @@ async fn blocking_component_is_abandoned_and_next_stage_proceeds() {
     let checks = std::panic::catch_unwind(|| {
         assert!(matches!(res, Ok(Ok(()))), "{res:?}");
         let next_at = next_at.expect("the next stage was cancelled");
-        assert!(next_at >= millis(50) + SETTLE, "{next_at:?}");
+        assert!(next_at >= millis(10) + millis(50) + SETTLE, "{next_at:?}");
         assert!(next_at < secs(2), "{next_at:?}");
         assert!(returned_at < secs(2), "{returned_at:?}");
         assert!(logs_contain(

@@ -76,6 +76,8 @@ pub struct Probe {
     clock: Clock,
     behaviour: Behaviour,
     fail_setup: bool,
+    setup_takes: Duration,
+    cancels_in_setup: Option<CancellationToken>,
     fail_close: bool,
     close_takes: Duration,
 }
@@ -86,6 +88,8 @@ pub fn probe(name: &'static str, clock: &Clock, behaviour: Behaviour) -> Probe {
         clock: clock.clone(),
         behaviour,
         fail_setup: false,
+        setup_takes: Duration::ZERO,
+        cancels_in_setup: None,
         fail_close: false,
         close_takes: Duration::ZERO,
     }
@@ -127,6 +131,20 @@ impl Probe {
         self
     }
 
+    /// `setup()` marks "<name> set up" after `d`, or "<name> setup dropped" if
+    /// its future is dropped first.
+    pub fn setting_up_in(mut self, d: Duration) -> Self {
+        self.setup_takes = d;
+        self
+    }
+
+    /// `setup()` cancels `token` and returns in the same poll: a trigger that
+    /// fires in the very tick a setup finishes.
+    pub fn cancelling_in_setup(mut self, token: &CancellationToken) -> Self {
+        self.cancels_in_setup = Some(token.clone());
+        self
+    }
+
     pub fn failing_close(mut self) -> Self {
         self.fail_close = true;
         self
@@ -154,6 +172,15 @@ impl Component for Probe {
 
     async fn setup(&self) -> Result<(), MadError> {
         self.clock.mark(self.ev("setup"));
+        if !self.setup_takes.is_zero() {
+            let dropped = DropMark::new(&self.clock, self.ev("setup dropped"));
+            tokio::time::sleep(self.setup_takes).await;
+            dropped.disarm();
+            self.clock.mark(self.ev("set up"));
+        }
+        if let Some(token) = &self.cancels_in_setup {
+            token.cancel();
+        }
         if self.fail_setup {
             return Err(anyhow::anyhow!("{} setup failed", self.name).into());
         }
@@ -240,11 +267,14 @@ impl RunBounded for Mad {
     }
 }
 
+/// Triggered at t = 0 of the run phase. Not a pre-cancelled token: that
+/// stops startup before any component runs. A watcher future resolves only
+/// once the runtime polls it, which is after setup as long as no `setup()`
+/// yields: do not combine it with `Probe::setting_up_in`.
 pub fn mad_triggered_at_start() -> Mad {
-    let token = CancellationToken::new();
-    token.cancel();
     let mut mad = Mad::builder();
-    mad.signals(false).shutdown_on(token);
+    mad.signals(false)
+        .shutdown_on_future(std::future::ready(()));
     mad
 }
 

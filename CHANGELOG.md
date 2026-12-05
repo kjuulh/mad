@@ -29,6 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the deadline skipped. See `docs/shutdown.md`.
 
 ### Fixed
+- A failed `setup()` closes the components already set up. Before, `run()`
+  returned the error at once and every component whose `setup()` had succeeded
+  kept what it opened. `close()` now runs on exactly the components whose
+  `setup()` finished, in declaration order (not on the failing one); the setup
+  error is returned as before, together with any `close()` errors in an
+  `AggregateError`. See `docs/decisions/0002`.
+- A shutdown trigger during setup is observed. The triggers are installed
+  before the first `setup()`; when one fires, the `setup()` in progress is
+  dropped, no component runs, the components already set up are closed, and
+  `run()` returns `Ok`. `shutdown_deadline` counts from the trigger, or from a
+  setup failure, and bounds those `close()` calls.
+- Failing to register the SIGTERM/Ctrl-C handlers is an error from `run()`.
+  Before, a SIGTERM registration failure panicked inside the watcher task
+  (signals then went unhandled), and a Ctrl-C registration failure shut the
+  service down as soon as it started.
 - `close()` runs on every component even when an earlier one fails. Before, the
   first failing `close()` skipped every component after it. A single close error
   is returned as before; several are returned together as an `AggregateError`.
@@ -44,6 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   swallow the panic and return `Ok`.
 
 ### Changed
+- **SIGTERM or Ctrl-C during setup is a graceful stop.** Before, the default
+  signal disposition killed the process (exit status 143) and skipped every
+  `close()`; now `run()` returns `Ok`, so a typical `main` exits 0. A `setup()`
+  that blocks its thread without yielding now holds off the signal until it
+  finishes or the process is killed.
+- **A `shutdown_on` token cancelled before `run()` means nothing starts**: no
+  `setup()` runs and `run()` returns `Ok`. Before, every component was set up
+  and started, then shut down at once. Likewise a `shutdown_on_future` future
+  that resolves during setup now stops startup; before, it was first polled
+  after setup.
 - **A component still running when its stage's grace runs out is aborted, not
   detached.** It is dropped at its next `.await`, so its drop guards run, and the
   next stage starts only once it has unwound (or after 100 ms, if it blocks its
@@ -74,6 +99,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characterization tests pin the 0.14.0 behaviour.
 
 ### Migration
+- A test or nested `Mad` that cancelled its `shutdown_on` token before `run()`
+  to get "start, then shut down at once" now starts nothing. Cancel the token
+  from a component's `run()` instead: that is the only trigger guaranteed to
+  fire after startup (a short sleep races a slow `setup()`).
+- A `setup()` that must not be interrupted half-way should be cancel-safe or
+  idempotent: it is now dropped when shutdown is triggered during startup.
 - A component that relied on running past its stage's grace (finishing a write
   after being "forced") is now dropped at its next `.await`. Give its stage a
   grace long enough for the work: `stage(c).cancellation(Some(..))`.

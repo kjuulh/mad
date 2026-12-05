@@ -13,20 +13,41 @@ const DRAIN_MS: u64 = 200;
 
 /// Spawn the demo with a piped stdout and wait until it prints `READY`.
 fn spawn_ready() -> (Child, BufReader<std::process::ChildStdout>) {
-    let mut child = Command::new(DEMO)
-        .env("DEMO_DRAIN_MS", DRAIN_MS.to_string())
+    spawn_until(
+        Command::new(DEMO).env("DEMO_DRAIN_MS", DRAIN_MS.to_string()),
+        "READY",
+    )
+}
+
+/// Every test here blocks on the child's stdout, so a demo that never prints
+/// its marker or never exits would hang the suite. The child is killed after
+/// this long instead, and the test fails on its output.
+const WATCHDOG: Duration = Duration::from_secs(10);
+
+fn spawn_until(
+    command: &mut Command,
+    marker: &str,
+) -> (Child, BufReader<std::process::ChildStdout>) {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn staged_shutdown_demo");
+    let pid = child.id() as libc::pid_t;
+    std::thread::spawn(move || {
+        std::thread::sleep(WATCHDOG);
+        // Harmless after the child has exited: a test process lives far
+        // shorter than it takes the kernel to reuse a pid.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    });
 
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     loop {
         line.clear();
         let n = reader.read_line(&mut line).expect("read stdout");
-        assert!(n > 0, "process exited before READY");
-        if line.starts_with("READY") {
+        assert!(n > 0, "process exited before {marker}");
+        if line.starts_with(marker) {
             break;
         }
     }
@@ -113,5 +134,38 @@ fn sigkill_terminates_process_by_signal() {
         status.signal(),
         Some(9),
         "process should be terminated by SIGKILL (signal 9), got {status:?}"
+    );
+}
+
+/// SIGTERM while a `setup()` hangs: before, the default disposition killed the
+/// process (signal 15). Now notmad has its handler installed, drops the hung
+/// setup, closes the components already set up, and `run()` returns `Ok`.
+#[test]
+fn sigterm_during_setup_closes_what_was_set_up_and_exits_cleanly() {
+    let (mut child, mut reader) = spawn_until(
+        Command::new(DEMO).env("DEMO_SETUP_HANGS", "1"),
+        "SETUP waiting",
+    );
+
+    signal(child.id(), libc::SIGTERM);
+
+    let mut out = String::new();
+    reader
+        .read_to_string(&mut out)
+        .expect("read remaining stdout");
+    let status = child.wait().expect("wait for child");
+
+    assert!(
+        status.success(),
+        "clean exit expected after SIGTERM during setup, got {status:?}\n---\n{out}"
+    );
+    assert_eq!(
+        out.matches("INGRESS closed").count(),
+        2,
+        "both ingress listeners finished setup and must be closed\n{out}"
+    );
+    assert!(
+        !out.contains("INGRESS draining") && !out.contains("PUBLISHER closed"),
+        "no component may run after a trigger during setup\n{out}"
     );
 }

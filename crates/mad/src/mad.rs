@@ -1,11 +1,15 @@
 use std::pin::Pin;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::component::ClosureComponent;
-use crate::runtime::{self, CloseBudget, Limits, Shutdown, Triggers};
+use crate::runtime::{self, CloseBudget, Deadline, Limits, Shutdown, Triggers};
 use crate::waiter::Waiter;
-use crate::{AggregateError, IntoComponent, IntoStage, MadError, Stage, Topology, TopologyStage};
+use crate::{
+    AggregateError, IntoComponent, IntoStage, MadError, SharedComponent, Stage, Topology,
+    TopologyStage,
+};
 
 /// The main lifecycle manager for running multiple components.
 ///
@@ -282,11 +286,9 @@ impl Mad {
     /// # }
     /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
     /// #     .build().unwrap().block_on(async {
-    /// # let stop = CancellationToken::new();
-    /// # stop.cancel();
     /// let started = tokio::time::Instant::now();
     /// Mad::builder()
-    /// #   .signals(false).shutdown_on(stop)
+    /// #   .signals(false).shutdown_on_future(std::future::ready(()))
     ///     .cancellation(Some(Duration::from_secs(20)))
     ///     // Four stages that each use their full 20 s grace would take 80 s...
     ///     .add(Hangs)
@@ -410,20 +412,32 @@ impl Mad {
     /// Runs all components until completion or shutdown.
     ///
     /// This method:
-    /// 1. Calls `setup()` on all components (in order)
-    /// 2. Starts all components concurrently
-    /// 3. Waits for shutdown signal (SIGTERM, Ctrl+C) or component failure
-    /// 4. Shuts the stages down in order: each stage's gate, then its drain,
+    /// 1. Installs the shutdown triggers (signals, [`Mad::shutdown_on`],
+    ///    [`Mad::shutdown_on_future`])
+    /// 2. Calls `setup()` on all components (in order)
+    /// 3. Starts all components concurrently
+    /// 4. Waits for a shutdown trigger or for any component to return
+    /// 5. Shuts the stages down in order: each stage's gate, then its drain,
     ///    then an abort of whatever is still running after its grace
-    /// 5. Calls `close()` on all components (in order)
+    /// 6. Calls `close()` on all components (in order)
+    ///
+    /// When `setup()` fails, or a shutdown trigger fires before every
+    /// `setup()` has finished, no component runs: `close()` is called on the
+    /// components whose `setup()` finished, in declaration order. A trigger
+    /// drops the `setup()` still in progress, and that component is not
+    /// closed. [`shutdown_deadline`](Mad::shutdown_deadline) counts from the
+    /// failure or the trigger and bounds those `close()` calls as it bounds a
+    /// normal shutdown.
     ///
     /// # Returns
     ///
     /// * `Ok(())` if all components shut down cleanly, or were aborted or
     ///   abandoned at a grace or the [`shutdown_deadline`](Mad::shutdown_deadline)
-    ///   (logged with `warn!`, not an error)
-    /// * `Err(MadError)` if any component fails or panics, a pre-stop gate
-    ///   panics, or a `close()` fails
+    ///   (logged with `warn!`, not an error), or a trigger stopped startup
+    /// * `Err(MadError)` if a `setup()` fails, a component's `run()` fails or
+    ///   panics, a pre-stop gate panics, or a `close()` fails. A `setup()`
+    ///   error is returned as-is unless a `close()` fails too, in which case
+    ///   both are returned in an [`AggregateError`]
     ///
     /// # Example
     ///
@@ -441,56 +455,10 @@ impl Mad {
         tracing::info!("running mad setup");
         tracing::debug!("shutdown topology:\n{}", self.topology());
 
-        self.setup_components().await?;
-
-        let Shutdown {
-            result: run_result,
-            close,
-        } = self.run_components().await;
-
-        let close_result = self.close_components(close).await;
-
-        tracing::info!("mad is closed down");
-        match (run_result, close_result) {
-            (Err(run), Err(close)) => {
-                return Err(MadError::AggregateError(AggregateError::new(vec![
-                    run, close,
-                ])));
-            }
-            (Ok(_), Ok(_)) => {}
-            (Ok(_), Err(close)) => return Err(close),
-            (Err(run), Ok(_)) => return Err(run),
-        }
-
-        Ok(())
-    }
-
-    async fn setup_components(&mut self) -> Result<(), MadError> {
-        tracing::debug!("setting up components");
-
-        for comp in self.stages.iter().flat_map(|s| s.components.iter()) {
-            tracing::trace!(component = %comp.info(), "mad setting up");
-
-            match comp.setup().await {
-                Ok(_) | Err(MadError::SetupNotDefined) => {}
-                Err(e) => return Err(e),
-            };
-        }
-
-        tracing::debug!("finished setting up components");
-
-        Ok(())
-    }
-
-    async fn run_components(&mut self) -> Shutdown {
-        tracing::debug!("running components");
-
         if self.stages.iter().all(|s| s.components.is_empty()) {
             tracing::debug!("no components to run");
-            return Shutdown {
-                result: Ok(()),
-                close: CloseBudget::Unbounded,
-            };
+            tracing::info!("mad is closed down");
+            return Ok(());
         }
 
         let triggers = Triggers {
@@ -498,65 +466,160 @@ impl Mad {
             token: self.external_shutdown.clone(),
             future: self.external_shutdown_task.take(),
         };
-        let limits = Limits {
-            grace: self.should_cancel,
-            deadline: self.shutdown_deadline,
+        let (trigger, watchers) = triggers.install().map_err(|e| {
+            MadError::Inner(anyhow::anyhow!("install the shutdown signal handlers: {e}"))
+        })?;
+
+        let components: Vec<SharedComponent> = self
+            .stages
+            .iter()
+            .flat_map(|s| s.components.iter().cloned())
+            .collect();
+
+        let (run_result, closing, budget) =
+            match setup_components(&components, &trigger, self.shutdown_deadline).await {
+                Startup::Ready => {
+                    tracing::debug!("running components");
+                    let limits = Limits {
+                        grace: self.should_cancel,
+                        deadline: self.shutdown_deadline,
+                    };
+                    let Shutdown { result, close } =
+                        runtime::run(&self.stages, limits, &trigger).await;
+                    (result, &components[..], close)
+                }
+                Startup::Stopped {
+                    result,
+                    set_up,
+                    close,
+                } => (result, &components[..set_up], close),
+            };
+        drop(watchers);
+        let close_result = close_components(closing, budget).await;
+
+        tracing::info!("mad is closed down");
+        match (run_result, close_result) {
+            (Err(run), Err(close)) => Err(MadError::AggregateError(AggregateError::new(vec![
+                run, close,
+            ]))),
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(close)) => Err(close),
+            (Err(run), Ok(())) => Err(run),
+        }
+    }
+}
+
+enum Startup {
+    Ready,
+    Stopped {
+        result: Result<(), MadError>,
+        set_up: usize,
+        close: CloseBudget,
+    },
+}
+
+async fn setup_components(
+    components: &[SharedComponent],
+    trigger: &CancellationToken,
+    deadline: Option<Duration>,
+) -> Startup {
+    tracing::debug!("setting up components");
+
+    for (index, comp) in components.iter().enumerate() {
+        tracing::trace!(component = %comp.info(), "mad setting up");
+
+        let setup = tokio::select! {
+            biased;
+            () = trigger.cancelled() => return interrupted(index, deadline),
+            setup = comp.setup() => setup,
         };
-        runtime::run(&self.stages, limits, triggers).await
+        match setup {
+            Ok(()) | Err(MadError::SetupNotDefined) => {}
+            Err(error) => {
+                tracing::debug!(component = %comp.info(), "setup failed; closing the components already set up");
+                return stopped(Err(error), index, deadline);
+            }
+        }
+    }
+    if trigger.is_cancelled() {
+        return interrupted(components.len(), deadline);
     }
 
-    async fn close_components(&mut self, budget: CloseBudget) -> Result<(), MadError> {
-        tracing::debug!("closing components");
+    tracing::debug!("finished setting up components");
+    Startup::Ready
+}
 
-        let components: Vec<_> = self.stages.iter().flat_map(|s| &s.components).collect();
-        let not_closed = |from: usize| -> Vec<String> {
-            components[from..]
-                .iter()
-                .map(|c| c.info().to_string())
-                .collect()
-        };
-        let until = match budget {
-            CloseBudget::Skip => {
-                tracing::warn!(
-                    not_closed = ?not_closed(0),
-                    "shutdown deadline reached; close() skipped"
-                );
-                return Ok(());
-            }
-            CloseBudget::Until(at) => Some(at),
-            CloseBudget::Unbounded => None,
-        };
+fn interrupted(set_up: usize, deadline: Option<Duration>) -> Startup {
+    tracing::info!(
+        set_up,
+        "shutdown triggered during setup; no component was started"
+    );
+    stopped(Ok(()), set_up, deadline)
+}
 
-        let mut errors = Vec::new();
-        for (index, comp) in components.iter().enumerate() {
-            tracing::trace!(component = %comp.info(), "mad closing");
-            let closed = match until {
-                Some(at) => match tokio::time::timeout_at(at, comp.close()).await {
-                    Ok(closed) => closed,
-                    Err(_) => {
-                        tracing::warn!(
-                            not_closed = ?not_closed(index),
-                            "shutdown deadline reached during close(); the rest are not closed"
-                        );
-                        break;
-                    }
-                },
-                None => comp.close().await,
-            };
-            match closed {
-                Ok(_) | Err(MadError::CloseNotDefined) => {}
-                // One component failing to close is no reason to leave the
-                // others' connections and files open.
-                Err(e) => errors.push(e),
-            };
+/// Stopping startup is a shutdown trigger like any other: the deadline
+/// counts from here.
+fn stopped(result: Result<(), MadError>, set_up: usize, deadline: Option<Duration>) -> Startup {
+    Startup::Stopped {
+        result,
+        set_up,
+        close: Deadline::starting_now(deadline).close_budget(),
+    }
+}
+
+async fn close_components(
+    components: &[SharedComponent],
+    budget: CloseBudget,
+) -> Result<(), MadError> {
+    tracing::debug!("closing components");
+
+    let not_closed = |from: usize| -> Vec<String> {
+        components[from..]
+            .iter()
+            .map(|c| c.info().to_string())
+            .collect()
+    };
+    let until = match budget {
+        CloseBudget::Skip => {
+            tracing::warn!(
+                not_closed = ?not_closed(0),
+                "shutdown deadline reached; close() skipped"
+            );
+            return Ok(());
         }
+        CloseBudget::Until(at) => Some(at),
+        CloseBudget::Unbounded => None,
+    };
 
-        tracing::debug!("closed components");
-
-        match errors.len() {
-            0 => Ok(()),
-            1 => Err(errors.remove(0)),
-            _ => Err(MadError::AggregateError(AggregateError::new(errors))),
+    let mut errors = Vec::new();
+    for (index, comp) in components.iter().enumerate() {
+        tracing::trace!(component = %comp.info(), "mad closing");
+        let closed = match until {
+            Some(at) => match tokio::time::timeout_at(at, comp.close()).await {
+                Ok(closed) => closed,
+                Err(_) => {
+                    tracing::warn!(
+                        not_closed = ?not_closed(index),
+                        "shutdown deadline reached during close(); the rest are not closed"
+                    );
+                    break;
+                }
+            },
+            None => comp.close().await,
+        };
+        match closed {
+            Ok(()) | Err(MadError::CloseNotDefined) => {}
+            // One component failing to close is no reason to leave the
+            // others' connections and files open.
+            Err(e) => errors.push(e),
         }
+    }
+
+    tracing::debug!("closed components");
+
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(errors.remove(0)),
+        _ => Err(MadError::AggregateError(AggregateError::new(errors))),
     }
 }

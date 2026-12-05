@@ -497,16 +497,23 @@ async fn external_future_triggers_shutdown() {
     assert_eq!(clock.at("a cancelled"), secs(3));
 }
 
+// Flipped in the lifecycle-gaps PR (docs/decisions/0002): 0.14 set up and
+// started every component, then shut down at once. A token cancelled before
+// `run()` is a stop requested before anything started, so nothing starts.
 #[tokio::test(start_paused = true)]
-async fn token_cancelled_before_run_is_seen() {
+async fn token_cancelled_before_run_starts_nothing() {
     let clock = Clock::new();
-    mad_triggered_at_start()
+    let token = CancellationToken::new();
+    token.cancel();
+    Mad::builder()
+        .signals(false)
+        .shutdown_on(token)
         .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))))
         .run_bounded()
         .await
         .unwrap();
 
-    assert_eq!(clock.at("a cancelled"), secs(0));
+    assert_eq!(clock.names(), Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -627,8 +634,11 @@ async fn run_and_close_errors_are_aggregated_together() {
     assert!(clock.saw("a closed"));
 }
 
+// Flipped in the lifecycle-gaps PR (docs/decisions/0002): 0.14 closed
+// nothing, leaving "a"'s setup() resources open. The components whose setup
+// finished are now closed, in declaration order; the failing one is not.
 #[tokio::test(start_paused = true)]
-async fn setup_error_skips_run_and_close() {
+async fn setup_error_skips_run_and_closes_what_was_set_up() {
     let clock = Clock::new();
     let res = mad_triggered_at_start()
         .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))))
@@ -637,7 +647,7 @@ async fn setup_error_skips_run_and_close() {
         .run_bounded()
         .await;
 
-    assert_eq!(clock.names(), vec!["a setup", "b setup"]);
+    assert_eq!(clock.names(), vec!["a setup", "b setup", "a closed"]);
     match res.unwrap_err() {
         MadError::Inner(e) => assert_eq!(e.to_string(), "b setup failed"),
         other => panic!("expected the setup error itself, got {other:?}"),

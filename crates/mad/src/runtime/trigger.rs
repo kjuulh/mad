@@ -15,26 +15,31 @@ impl Triggers {
     /// watchers that cancel it. Dropping the watchers aborts them, so nothing
     /// installed here outlives `run()`, the `shutdown_on_future` future
     /// included.
-    pub(crate) fn install(self) -> (CancellationToken, JoinSet<()>) {
-        let fired = CancellationToken::new();
+    ///
+    /// The external token is the parent rather than a watched token so that
+    /// one cancelled before `run()` is seen by setup's first check, whatever
+    /// order the runtime polls tasks in.
+    ///
+    /// The signal handlers are registered here, not inside the watcher, so a
+    /// signal that arrives before the runtime first polls the watcher is
+    /// still caught rather than killing the process.
+    pub(crate) fn install(self) -> std::io::Result<(CancellationToken, JoinSet<()>)> {
+        let fired = self
+            .token
+            .as_ref()
+            .map_or_else(CancellationToken::new, CancellationToken::child_token);
         let mut watchers = JoinSet::new();
 
         if self.signals {
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
             let fired = fired.clone();
             watchers.spawn(async move {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = signal_unix_terminate() => {}
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
                 }
                 tracing::debug!("shutdown signal received");
-                fired.cancel();
-            });
-        }
-        if let Some(external) = self.token {
-            let fired = fired.clone();
-            watchers.spawn(async move {
-                external.cancelled().await;
-                tracing::debug!("external shutdown token cancelled");
                 fired.cancel();
             });
         }
@@ -47,11 +52,6 @@ impl Triggers {
             });
         }
 
-        (fired, watchers)
+        Ok((fired, watchers))
     }
-}
-
-async fn signal_unix_terminate() {
-    let mut sigterm = signal(SignalKind::terminate()).expect("Failed to bind SIGTERM handler");
-    sigterm.recv().await;
 }

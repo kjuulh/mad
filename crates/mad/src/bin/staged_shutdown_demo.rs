@@ -16,6 +16,9 @@
 //!   cargo run -p notmad --bin staged_shutdown_demo &
 //!   kill -TERM %1     # watch the ordered drain
 //!
+//! With `DEMO_SETUP_HANGS=1` the worker's `setup()` prints `SETUP waiting` and
+//! never finishes, for exercising a signal that arrives during startup.
+//!
 //! It's driven by `tests/signal.rs` (spawn, send real signals, assert).
 
 use std::io::Write;
@@ -70,6 +73,13 @@ impl Component for Worker {
     fn info(&self) -> ComponentInfo {
         "worker".into()
     }
+    async fn setup(&self) -> Result<(), MadError> {
+        if std::env::var_os("DEMO_SETUP_HANGS").is_some() {
+            emit("SETUP waiting");
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
     async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
         cancel.cancelled().await;
         emit("WORKER stopped");
@@ -113,6 +123,10 @@ impl Component for Ingress {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         emit("INGRESS drained");
+        Ok(())
+    }
+    async fn close(&self) -> Result<(), MadError> {
+        emit("INGRESS closed");
         Ok(())
     }
 }

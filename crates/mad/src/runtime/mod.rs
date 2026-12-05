@@ -43,7 +43,7 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    fn starting_now(deadline: Option<Duration>) -> Self {
+    pub(crate) fn starting_now(deadline: Option<Duration>) -> Self {
         let t0 = Instant::now();
         Self {
             hard: deadline.map(|d| t0 + d.saturating_sub(ABORT_SETTLE)),
@@ -55,7 +55,7 @@ impl Deadline {
         until(self.hard).await
     }
 
-    fn close_budget(&self) -> CloseBudget {
+    pub(crate) fn close_budget(&self) -> CloseBudget {
         match (self.hard, self.end) {
             (Some(hard), _) if Instant::now() >= hard => CloseBudget::Skip,
             (_, Some(end)) => CloseBudget::Until(end),
@@ -72,12 +72,11 @@ pub(crate) async fn until(at: Option<Instant>) {
     }
 }
 
-pub(crate) async fn run(stages: &[Stage], limits: Limits, triggers: Triggers) -> Shutdown {
+pub(crate) async fn run(stages: &[Stage], limits: Limits, trigger: &CancellationToken) -> Shutdown {
     let life = CancellationToken::new();
     // Cancelled however run() ends, including its future being dropped.
     let _life = life.clone().drop_guard();
     let mut supervisor = Supervisor::spawn(stages, &life);
-    let (trigger, _watchers) = triggers.install();
 
     // Any component returning on its own also starts shutdown, keeping
     // notmad's original "first one done stops the rest".
