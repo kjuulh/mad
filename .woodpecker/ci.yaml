@@ -3,6 +3,7 @@
 # Pure-Rust library — no external services needed. The `signal` integration
 # test spawns the `staged_shutdown_demo` binary and sends it real
 # SIGTERM/SIGKILL (via libc), so it runs like any other test in the container.
+# ci/run-examples.sh then runs every example and checks how it exits.
 
 when:
   - event: push
@@ -38,6 +39,7 @@ steps:
       - cargo clippy --all-targets -- -D warnings
       - cargo test --all
       - cargo build --examples --bins
+      - timeout 300 ci/run-examples.sh
       - 'if command -v ci-cache >/dev/null; then ci-cache stats; fi'  # ci-cache: managed by kjuulh/woodpecker-forest
 
   cache-save:  # ci-cache: managed by kjuulh/woodpecker-forest
