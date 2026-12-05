@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Docs
+- Migration from 0.14, missing from 0.15.0's notes: a nested `Mad` left at the
+  default grace now aborts its components 100 ms after the parent reaches its
+  stage. In 0.14 they were detached and kept running. Set the child's grace, or
+  use `cancellation(None)` to inherit the parent's. `docs/how-to/nest-a-mad.md`
+  now says so, and that a library exposing a nested `Mad` as a `Component` ties
+  its users to its notmad minor version.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added
