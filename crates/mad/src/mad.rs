@@ -3,7 +3,7 @@ use std::pin::Pin;
 use tokio_util::sync::CancellationToken;
 
 use crate::component::ClosureComponent;
-use crate::runtime::{self, Triggers};
+use crate::runtime::{self, CloseBudget, Limits, Shutdown, Triggers};
 use crate::waiter::Waiter;
 use crate::{AggregateError, IntoComponent, IntoStage, MadError, Stage, Topology, TopologyStage};
 
@@ -44,6 +44,8 @@ pub struct Mad {
 
     should_cancel: Option<std::time::Duration>,
 
+    shutdown_deadline: Option<std::time::Duration>,
+
     /// Whether to install the OS signal handler (SIGTERM / Ctrl-C) that begins
     /// shutdown. On by default; disable with [`Mad::signals`] for a nested `Mad`
     /// whose parent owns the process signals.
@@ -79,6 +81,7 @@ impl Mad {
             stages: Vec::new(),
 
             should_cancel: Some(std::time::Duration::from_millis(100)),
+            shutdown_deadline: None,
             handle_signals: true,
             external_shutdown: None,
             external_shutdown_task: None,
@@ -98,7 +101,8 @@ impl Mad {
     /// so in-flight work isn't starved of its dependencies — then the next
     /// stage, and so on. Components within one stage are cancelled together and
     /// drain in parallel. Each stage gets its own drain grace (see
-    /// [`Mad::cancellation`]) before it is force-stopped.
+    /// [`Mad::cancellation`] and [`Stage::cancellation`]) before its remaining
+    /// components are aborted.
     ///
     /// So declare your outermost / ingress layer first and its dependencies
     /// later. (This is the inverse of go-garden's `Add`, which sets up in add
@@ -215,16 +219,17 @@ impl Mad {
         self.add(comp)
     }
 
-    /// Configures the cancellation timeout behavior.
+    /// The default graceful window of every stage: how long a stage's
+    /// components get, after their token is cancelled, before notmad aborts the
+    /// ones still running. **100 ms by default.**
     ///
-    /// When a shutdown signal is received, MAD will:
-    /// 1. Send cancellation tokens to all components
-    /// 2. Wait for the specified duration
-    /// 3. Force shutdown if components haven't stopped
+    /// Each stage waits this long in turn, so N stages that all hang take
+    /// N × this value. Override it per stage with [`Stage::cancellation`], and
+    /// bound the whole shutdown with [`Mad::shutdown_deadline`].
     ///
     /// # Arguments
     ///
-    /// * `should_cancel` - Duration to wait after cancellation before forcing shutdown.
+    /// * `should_cancel` - Duration to wait after cancellation before aborting.
     ///   Pass `None` to wait indefinitely.
     ///
     /// # Example
@@ -242,6 +247,64 @@ impl Mad {
     /// ```
     pub fn cancellation(&mut self, should_cancel: Option<std::time::Duration>) -> &mut Self {
         self.should_cancel = should_cancel;
+
+        self
+    }
+
+    /// Bound the whole shutdown: [`run`](Mad::run) returns at most `deadline`
+    /// after shutdown is triggered, across every stage's gate and drain and
+    /// every component's `close()`. **Unset by default.**
+    ///
+    /// Set it below whatever kills the process after its stop signal (ECS
+    /// `stopTimeout`, the Kubernetes termination grace period) so notmad gets to
+    /// stop components in order before the kill does it out of order. The
+    /// 100 ms notmad waits for aborted components to unwind is inside
+    /// `deadline`, not added to it.
+    ///
+    /// When it is reached, ordering is given up: the current gate is dropped,
+    /// later gates are skipped, every component still running is aborted, and
+    /// `close()` is not called on any component (a `close()` already running is
+    /// cut off). `warn!` lines name what was aborted, abandoned and not closed.
+    /// None of that is an error from `run`.
+    ///
+    /// Gates and `close()` run on `run`'s own task, so the deadline can only cut
+    /// them at an `.await`: one that blocks its thread delays `run` with it.
+    ///
+    /// ```rust
+    /// # use notmad::{Component, Mad, MadError, stage};
+    /// # use std::time::Duration;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # struct Hangs;
+    /// # impl Component for Hangs {
+    /// #     async fn run(&self, _: CancellationToken) -> Result<(), MadError> {
+    /// #         std::future::pending().await
+    /// #     }
+    /// # }
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
+    /// #     .build().unwrap().block_on(async {
+    /// # let stop = CancellationToken::new();
+    /// # stop.cancel();
+    /// let started = tokio::time::Instant::now();
+    /// Mad::builder()
+    /// #   .signals(false).shutdown_on(stop)
+    ///     .cancellation(Some(Duration::from_secs(20)))
+    ///     // Four stages that each use their full 20 s grace would take 80 s...
+    ///     .add(Hangs)
+    ///     .add(Hangs)
+    ///     .add(Hangs)
+    ///     .add(Hangs)
+    ///     // ...but the process is killed 120 s after SIGTERM, and other work
+    ///     // needs time too, so stop by 30 s.
+    ///     .shutdown_deadline(Duration::from_secs(30))
+    ///     .run()
+    ///     .await?;
+    ///
+    /// assert!(started.elapsed() <= Duration::from_secs(30));
+    /// # Ok::<_, MadError>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn shutdown_deadline(&mut self, deadline: std::time::Duration) -> &mut Self {
+        self.shutdown_deadline = Some(deadline);
 
         self
     }
@@ -336,6 +399,9 @@ impl Mad {
                         .iter()
                         .map(|c| c.info().to_string())
                         .collect(),
+                    grace: stage.grace.unwrap_or(self.should_cancel),
+                    grace_overridden: stage.grace.is_some(),
+                    pre_stop_timeout: stage.pre_stop_timeout,
                 })
                 .collect(),
         }
@@ -347,13 +413,17 @@ impl Mad {
     /// 1. Calls `setup()` on all components (in order)
     /// 2. Starts all components concurrently
     /// 3. Waits for shutdown signal (SIGTERM, Ctrl+C) or component failure
-    /// 4. Sends cancellation to all components
+    /// 4. Shuts the stages down in order: each stage's gate, then its drain,
+    ///    then an abort of whatever is still running after its grace
     /// 5. Calls `close()` on all components (in order)
     ///
     /// # Returns
     ///
-    /// * `Ok(())` if all components shut down cleanly
-    /// * `Err(MadError)` if any component fails, or a pre-stop gate panics
+    /// * `Ok(())` if all components shut down cleanly, or were aborted or
+    ///   abandoned at a grace or the [`shutdown_deadline`](Mad::shutdown_deadline)
+    ///   (logged with `warn!`, not an error)
+    /// * `Err(MadError)` if any component fails or panics, a pre-stop gate
+    ///   panics, or a `close()` fails
     ///
     /// # Example
     ///
@@ -373,9 +443,12 @@ impl Mad {
 
         self.setup_components().await?;
 
-        let run_result = self.run_components().await;
+        let Shutdown {
+            result: run_result,
+            close,
+        } = self.run_components().await;
 
-        let close_result = self.close_components().await;
+        let close_result = self.close_components(close).await;
 
         tracing::info!("mad is closed down");
         match (run_result, close_result) {
@@ -409,12 +482,15 @@ impl Mad {
         Ok(())
     }
 
-    async fn run_components(&mut self) -> Result<(), MadError> {
+    async fn run_components(&mut self) -> Shutdown {
         tracing::debug!("running components");
 
         if self.stages.iter().all(|s| s.components.is_empty()) {
             tracing::debug!("no components to run");
-            return Ok(());
+            return Shutdown {
+                result: Ok(()),
+                close: CloseBudget::Unbounded,
+            };
         }
 
         let triggers = Triggers {
@@ -422,15 +498,51 @@ impl Mad {
             token: self.external_shutdown.clone(),
             future: self.external_shutdown_task.take(),
         };
-        runtime::run(&self.stages, self.should_cancel, triggers).await
+        let limits = Limits {
+            grace: self.should_cancel,
+            deadline: self.shutdown_deadline,
+        };
+        runtime::run(&self.stages, limits, triggers).await
     }
 
-    async fn close_components(&mut self) -> Result<(), MadError> {
+    async fn close_components(&mut self, budget: CloseBudget) -> Result<(), MadError> {
         tracing::debug!("closing components");
 
-        for comp in self.stages.iter().flat_map(|s| s.components.iter()) {
+        let components: Vec<_> = self.stages.iter().flat_map(|s| &s.components).collect();
+        let not_closed = |from: usize| -> Vec<String> {
+            components[from..]
+                .iter()
+                .map(|c| c.info().to_string())
+                .collect()
+        };
+        let until = match budget {
+            CloseBudget::Skip => {
+                tracing::warn!(
+                    not_closed = ?not_closed(0),
+                    "shutdown deadline reached; close() skipped"
+                );
+                return Ok(());
+            }
+            CloseBudget::Until(at) => Some(at),
+            CloseBudget::Unbounded => None,
+        };
+
+        for (index, comp) in components.iter().enumerate() {
             tracing::trace!(component = %comp.info(), "mad closing");
-            match comp.close().await {
+            let closed = match until {
+                Some(at) => match tokio::time::timeout_at(at, comp.close()).await {
+                    Ok(closed) => closed,
+                    Err(_) => {
+                        tracing::warn!(
+                            not_closed = ?not_closed(index),
+                            "shutdown deadline reached during close(); the rest are not closed"
+                        );
+                        return Ok(());
+                    }
+                },
+                None => comp.close().await,
+            };
+            match closed {
                 Ok(_) | Err(MadError::CloseNotDefined) => {}
                 Err(e) => return Err(e),
             };

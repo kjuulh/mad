@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{fmt::Display, time::Duration};
 
 /// A snapshot of the app's shutdown topology: the stages in **drain order**
 /// (stage 0 drains first, each fully before the next) and the components in
@@ -20,6 +20,7 @@ use std::fmt::Display;
 /// println!("{}", app.topology().to_json());
 /// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Topology {
     /// Stages in drain order — index 0 drains first, each fully before the next.
     pub stages: Vec<TopologyStage>,
@@ -27,6 +28,7 @@ pub struct Topology {
 
 /// One stage within a [`Topology`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TopologyStage {
     /// Declaration index, which is also the drain order (0 drains first).
     pub index: usize,
@@ -36,6 +38,18 @@ pub struct TopologyStage {
     pub pre_stop: Option<String>,
     /// Names of the components in this stage. They start and drain in parallel.
     pub components: Vec<String>,
+    /// The stage's graceful window: its own
+    /// [`Stage::cancellation`](crate::Stage::cancellation) if it sets one,
+    /// otherwise [`Mad::cancellation`](crate::Mad::cancellation). `None` means
+    /// it waits for its components however long they take. The JSON and the
+    /// diagram show it only on a stage that sets its own.
+    pub grace: Option<Duration>,
+    /// The stage's [`Stage::pre_stop_timeout`](crate::Stage::pre_stop_timeout),
+    /// if set. `None` means the gate (if any) is unbounded. The JSON and the
+    /// diagram show it only on a stage that has a gate, since it does nothing
+    /// without one.
+    pub pre_stop_timeout: Option<Duration>,
+    pub(crate) grace_overridden: bool,
 }
 
 impl Topology {
@@ -56,12 +70,24 @@ impl Topology {
                 None => "null".to_string(),
             };
             out.push_str(&format!(
-                "{{\"index\":{},\"drain_order\":{},\"parallel\":{},\"pre_stop\":{},\"components\":[",
+                "{{\"index\":{},\"drain_order\":{},\"parallel\":{},\"pre_stop\":{},",
                 st.index,
                 st.index + 1,
                 st.components.len() > 1,
                 pre_stop,
             ));
+            // Only stages that override a limit gain keys, so the output for
+            // a 0.14 configuration stays byte-identical.
+            if let (Some(_), Some(timeout)) = (&st.pre_stop, st.pre_stop_timeout) {
+                out.push_str(&format!("\"pre_stop_timeout_ms\":{},", timeout.as_millis()));
+            }
+            if st.grace_overridden {
+                match st.grace {
+                    Some(grace) => out.push_str(&format!("\"grace_ms\":{},", grace.as_millis())),
+                    None => out.push_str("\"grace_ms\":null,"),
+                }
+            }
+            out.push_str("\"components\":[");
             for (j, c) in st.components.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
@@ -109,7 +135,20 @@ impl Display for Topology {
                 Some(label) => format!("  [{label}]"),
                 None => String::new(),
             };
-            writeln!(f, "{indent}└─ stage {} — {order}{parallel}{gate}", st.index)?;
+            let gate_timeout = match (&st.pre_stop, st.pre_stop_timeout) {
+                (Some(_), Some(timeout)) => format!("  [gate ≤ {timeout:?}]"),
+                _ => String::new(),
+            };
+            let grace = match (st.grace_overridden, st.grace) {
+                (false, _) => String::new(),
+                (true, Some(grace)) => format!("  [grace {grace:?}]"),
+                (true, None) => "  [grace unbounded]".to_string(),
+            };
+            writeln!(
+                f,
+                "{indent}└─ stage {} — {order}{parallel}{gate}{gate_timeout}{grace}",
+                st.index
+            )?;
             let ci = format!("{indent}   ");
             if st.components.is_empty() {
                 writeln!(f, "{ci}• (empty)")?;

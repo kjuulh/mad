@@ -1,66 +1,83 @@
-use std::{collections::HashMap, error::Error};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
-use tokio::task::{self, JoinError, JoinSet};
+use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{AggregateError, MadError, SharedComponent, Stage};
-
-/// What forcing a stage does to the components still running in it.
-pub(crate) enum ForcePolicy {
-    /// Stop waiting for the component and report it as `Ok`, leaving its task
-    /// running. A detached task outlives its stage, which breaks stage
-    /// ordering (docs/decisions/0001); it is what released versions do.
-    Detach,
-}
+use crate::{AggregateError, MadError, Stage};
 
 /// Owns every component task and is the only place their completions are
 /// recorded, so each phase of a stage's shutdown sees the same bookkeeping.
+///
+/// Dropping it aborts every task still in the set: a dropped `run()` stops its
+/// components instead of leaving them running unowned.
 pub(crate) struct Supervisor {
-    tasks: JoinSet<Completion>,
-    stage_of: HashMap<task::Id, usize>,
-    stages: Vec<StageTokens>,
+    tasks: JoinSet<Result<(), MadError>>,
+    slots: HashMap<task::Id, Slot>,
+    stages: Vec<StageState>,
     errors: Vec<MadError>,
 }
 
-struct StageTokens {
-    graceful: CancellationToken,
-    force: CancellationToken,
+struct Slot {
+    stage: usize,
+    index: usize,
+    // Filled in by the task itself, so a panicking `info()` surfaces as that
+    // component's panic rather than as a panic out of `run()`.
+    name: Arc<OnceLock<String>>,
+    abort: AbortHandle,
+}
+
+struct StageState {
+    token: CancellationToken,
     live: usize,
 }
 
-struct Completion {
-    name: Option<String>,
-    res: Result<(), MadError>,
+pub(crate) struct Aborted {
+    id: task::Id,
+    order: (usize, usize),
+    name: String,
 }
 
 impl Supervisor {
-    pub(crate) fn spawn(stages: &[Stage], policy: ForcePolicy) -> Self {
+    /// Starts every component of every stage at once. Each stage's token is a
+    /// child of `life`, so whatever ends `run()` also cancels every component.
+    pub(crate) fn spawn(stages: &[Stage], life: &CancellationToken) -> Self {
         let mut supervisor = Self {
             tasks: JoinSet::new(),
-            stage_of: HashMap::new(),
+            slots: HashMap::new(),
             stages: Vec::with_capacity(stages.len()),
             errors: Vec::new(),
         };
 
-        for (index, stage) in stages.iter().enumerate() {
-            let tokens = StageTokens {
-                graceful: CancellationToken::new(),
-                force: CancellationToken::new(),
-                live: stage.components.len(),
-            };
-            for comp in &stage.components {
-                let task = match policy {
-                    ForcePolicy::Detach => detach_on_force(
-                        comp.clone(),
+        for (stage, members) in stages.iter().enumerate() {
+            let token = life.child_token();
+            for (index, comp) in members.components.iter().enumerate() {
+                let comp = comp.clone();
+                let cancel = token.child_token();
+                let name = Arc::new(OnceLock::new());
+                let named = name.clone();
+                let abort = supervisor.tasks.spawn(async move {
+                    let info = comp.info();
+                    let _ = named.set(info.to_string());
+                    tracing::debug!(component = %info, stage, "mad running");
+                    comp.run(cancel).await
+                });
+                supervisor.slots.insert(
+                    abort.id(),
+                    Slot {
+                        stage,
                         index,
-                        tokens.graceful.child_token(),
-                        tokens.force.child_token(),
-                    ),
-                };
-                let id = supervisor.tasks.spawn(task).id();
-                supervisor.stage_of.insert(id, index);
+                        name,
+                        abort,
+                    },
+                );
             }
-            supervisor.stages.push(tokens);
+            supervisor.stages.push(StageState {
+                token,
+                live: members.components.len(),
+            });
         }
 
         supervisor
@@ -69,30 +86,35 @@ impl Supervisor {
     /// Waits for the next component to finish in any stage and records it.
     /// Returns its stage, or `None` once every component has finished.
     pub(crate) async fn next_completion(&mut self) -> Option<usize> {
-        let (id, Completion { name, res }) = match self.tasks.join_next_with_id().await? {
-            Ok(joined) => joined,
-            // Only reachable if the wrapper task itself panicked, i.e. a
-            // component's `info()` panicked before its `run` was spawned.
-            Err(join) => (
-                join.id(),
-                Completion {
-                    name: None,
-                    res: Err(run_error(join)),
-                },
-            ),
+        let (id, res) = match self.tasks.join_next_with_id().await? {
+            Ok((id, res)) => (id, Ok(res)),
+            // Two ways here: the component panicked (its `info()` included),
+            // or `abort` / `abort_all` cancelled it.
+            Err(join) => (join.id(), Err(join)),
         };
-        let stage = self
-            .stage_of
+        let slot = self
+            .slots
             .remove(&id)
             .expect("every component task is registered when it is spawned");
-        self.stages[stage].live -= 1;
+        self.stages[slot.stage].live -= 1;
 
+        let stage = slot.stage;
+        let name = slot.name.get();
         match res {
-            Err(e) => {
+            Ok(Ok(())) => tracing::debug!(component = ?name, stage, "component completed"),
+            Ok(Err(e)) => {
                 tracing::debug!(error = e.to_string(), component = ?name, stage, "component completed with error");
                 self.errors.push(e);
             }
-            Ok(_) => tracing::debug!(component = ?name, stage, "component completed"),
+            // Q5 in docs/decisions/0001: an abort is logged, not an error, until 1.0.
+            Err(join) if join.is_cancelled() => {
+                tracing::debug!(component = ?name, stage, "component aborted");
+            }
+            Err(join) => {
+                let e = run_error(join);
+                tracing::debug!(error = e.to_string(), component = ?name, stage, "component panicked");
+                self.errors.push(e);
+            }
         }
 
         Some(stage)
@@ -106,16 +128,48 @@ impl Supervisor {
         !self.tasks.is_empty()
     }
 
+    pub(crate) fn is_live(&self, aborted: &Aborted) -> bool {
+        self.slots.contains_key(&aborted.id)
+    }
+
     pub(crate) fn record_error(&mut self, error: MadError) {
         self.errors.push(error);
     }
 
     pub(crate) fn cancel(&self, stage: usize) {
-        self.stages[stage].graceful.cancel();
+        self.stages[stage].token.cancel();
     }
 
-    pub(crate) fn force(&self, stage: usize) {
-        self.stages[stage].force.cancel();
+    /// Aborts the stage's live components. They unwind at their next `.await`.
+    pub(crate) fn abort(&self, stage: usize) -> Vec<Aborted> {
+        self.abort_where(|slot| slot.stage == stage)
+    }
+
+    pub(crate) fn abort_all(&self) -> Vec<Aborted> {
+        self.abort_where(|_| true)
+    }
+
+    fn abort_where(&self, matches: impl Fn(&Slot) -> bool) -> Vec<Aborted> {
+        let mut aborted: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| matches(slot))
+            .map(|(id, slot)| {
+                slot.abort.abort();
+                Aborted {
+                    id: *id,
+                    order: (slot.stage, slot.index),
+                    name: slot
+                        .name
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                }
+            })
+            .collect();
+        // The map iterates in random order; the warning should not.
+        aborted.sort_by_key(|a| a.order);
+        aborted
     }
 
     pub(crate) fn into_result(mut self) -> Result<(), MadError> {
@@ -128,57 +182,20 @@ impl Supervisor {
     }
 }
 
-impl Drop for Supervisor {
-    // A dropped run() leaves the wrapper tasks running, as plain spawns did:
-    // a wrapper aborted before its first poll would never start its component.
-    fn drop(&mut self) {
-        self.tasks.detach_all();
-    }
-}
-
-/// Runs the component in a task of its own and reports how it ended. When
-/// `force` fires first the inner task's handle is dropped, which detaches it.
-async fn detach_on_force(
-    comp: SharedComponent,
-    stage: usize,
-    graceful: CancellationToken,
-    force: CancellationToken,
-) -> Completion {
-    let info = comp.info().clone();
-
-    tracing::debug!(component = %info, stage, "mad running");
-
-    let handle = tokio::spawn(async move { comp.run(graceful).await });
-
-    let res = tokio::select! {
-        _ = force.cancelled() => Ok(()),
-        res = handle => match res {
-            Ok(res) => res,
-            Err(join) => Err(run_error(join)),
-        },
-    };
-
-    Completion {
-        name: info.name,
-        res,
+impl Aborted {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 }
 
 fn run_error(join: JoinError) -> MadError {
-    match join.source() {
-        Some(error) => MadError::RunError {
-            run: anyhow::anyhow!("component aborted: {:?}", error),
-        },
-        None => {
-            if join.is_panic() {
-                MadError::RunError {
-                    run: anyhow::anyhow!("component panicked: {}", join),
-                }
-            } else {
-                MadError::RunError {
-                    run: anyhow::anyhow!("component faced unknown error: {}", join),
-                }
-            }
+    if join.is_panic() {
+        MadError::RunError {
+            run: anyhow::anyhow!("component panicked: {}", join),
+        }
+    } else {
+        MadError::RunError {
+            run: anyhow::anyhow!("component faced unknown error: {}", join),
         }
     }
 }

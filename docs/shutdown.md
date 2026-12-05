@@ -1,0 +1,74 @@
+# Shutdown reference
+
+How `Mad::run` shuts down, what each limit does, and the bounds it keeps. For how to choose the limits, see [Shutdown timeouts](../README.md#shutdown-timeouts) in the README. The reasoning behind the design is in [decision 0001](decisions/0001-stage-timeouts-and-gate-fix.md).
+
+## Phases
+
+`run()` calls `setup()` on every component in declaration order. It then starts every component at once and waits for a **trigger**: SIGTERM or Ctrl-C (unless `signals(false)`), the `shutdown_on` token, the `shutdown_on_future` future, or any component returning. The trigger time is **T0**.
+
+From T0, stages shut down one at a time in declaration order. Each stage goes through:
+
+| Phase | What happens | Ends when |
+|---|---|---|
+| Gate | Only if the stage has a `pre_stop` gate. Its components keep running. | The gate resolves, panics (reported as an error) or reaches its `pre_stop_timeout` (its future is dropped). Components returning, in this stage or any other, do not end it. |
+| Drain | The stage's cancellation token is cancelled. | Every component of the stage has returned, or its grace has passed. |
+| Abort | Each component still running is aborted, so it is dropped at its next `.await`. | Every aborted component has unwound, or 100 ms (`ABORT_SETTLE`) has passed. Components still running then are **abandoned**: they block their thread, and notmad cannot stop them. |
+
+Then the next stage starts. After the last stage, `close()` runs on every component in declaration order.
+
+## Limits
+
+| Limit | Set with | Default | Scope |
+|---|---|---|---|
+| Grace | `Mad::cancellation(Option<Duration>)` | 100 ms | Every stage without its own |
+| Stage grace | `Stage::cancellation(Option<Duration>)` | inherits `Mad::cancellation` | One stage |
+| Gate timeout | `Stage::pre_stop_timeout(Duration)` | none (unbounded) | One stage's gate |
+| Shutdown deadline | `Mad::shutdown_deadline(Duration)` | none | Everything from T0, `close()` included |
+
+A grace of `None` waits for the stage's components however long they take.
+
+## The shutdown deadline
+
+With a deadline `D`, notmad gives up on ordering at **T0 + D − 100 ms**:
+
+- the current gate is dropped, and later stages' gates are skipped;
+- every component still running, in every remaining stage, is aborted at once, with no grace;
+- `run()` waits for aborted components to unwind until T0 + D, then returns;
+- `close()` is skipped for every component. A `close()` already running when T0 + D arrives is cut off, and the components after it are not closed.
+
+So `run()` returns by T0 + D. The 100 ms settle time is inside `D`, not added to it. If `D` is under 100 ms, the deadline fires at T0.
+
+## Bounds
+
+- **Per stage**: with a gate timeout `g` and a grace `c`, a stage ends within `g + c + 100 ms` of being reached.
+- **Run phase**: the sum of that over every stage, measured from T0.
+- **With a deadline**: by T0 + D, whatever the other limits are, `close()` included, as long as the gates and `close()` calls yield (see below).
+
+These hold because every wait notmad makes races a timer, except where you chose no limit (a `None` grace or a gate without a timeout) and set no deadline. `tests/stage_timeouts.rs` checks them, including against 200 seeded random configurations.
+
+## Reporting
+
+`run()` returns `Err` for component errors and panics, pre-stop gate panics, and `close()` errors. Aborted and abandoned components, timed-out gates and skipped closes are **not** errors. Each one produces a `warn!` line that names the stage and the components:
+
+| Event | Message |
+|---|---|
+| A stage's grace ran out | `stage drain grace elapsed; aborted the components still running` with `aborted` and `abandoned` |
+| A gate timed out | `pre-stop gate timed out; draining the stage` |
+| The deadline cut a gate | `shutdown deadline reached during the pre-stop gate` |
+| The deadline skipped a gate | `shutdown deadline reached; pre-stop gate skipped` |
+| The deadline aborted components | `shutdown deadline reached; aborted every component still running` with `aborted` and `abandoned` |
+| The deadline skipped or cut `close()` | `shutdown deadline reached; close() skipped` or `… during close(); the rest are not closed`, with `not_closed` |
+
+## Dropping `run()`
+
+Dropping the `run()` future (for example a parent `Mad` aborting the component that runs a nested one) cancels every component's token, aborts every component task and stops the trigger watchers, including the `shutdown_on_future` future.
+
+## Not guaranteed
+
+- Without a deadline, a `None` grace or a gate without a timeout can wait forever.
+- `setup()` has no time limit, and a trigger that fires during setup is only seen once setup has finished.
+- An abandoned component keeps running until the process exits. Without a deadline, `close()` is still called on it after the last stage, while its `run()` may still be executing.
+- Gates and `close()` run on `run()`'s own task. One that blocks its thread without yielding stalls `run()` itself, and no limit can cut it short, the deadline included.
+- A component aborted before it was first polled is named `unknown` in the warnings, because its name is read when it starts. With a deadline of zero there is no settle time at all, so aborted components are reported as abandoned even if they would have unwound.
+- Times are exact on tokio's clock; on a real one they include scheduling latency.
+- After `run()` returns, tokio keeps its SIGTERM and Ctrl-C handlers installed, so a later SIGTERM does not kill the process by default.

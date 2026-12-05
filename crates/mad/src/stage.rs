@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::component::ClosureComponent;
@@ -9,9 +11,22 @@ use crate::{IntoComponent, MadError, SharedComponent};
 pub struct Stage {
     pub(crate) components: Vec<SharedComponent>,
     pub(crate) pre_stop: Option<Box<dyn PreStop>>,
+    /// `None`: inherit [`Mad::cancellation`](crate::Mad::cancellation).
+    /// `Some(None)`: wait forever.
+    pub(crate) grace: Option<Option<Duration>>,
+    pub(crate) pre_stop_timeout: Option<Duration>,
 }
 
 impl Stage {
+    fn of(component: impl IntoComponent) -> Self {
+        Self {
+            components: vec![component.into_component()],
+            pre_stop: None,
+            grace: None,
+            pre_stop_timeout: None,
+        }
+    }
+
     /// Add another component to this stage. Members of a stage run and drain in
     /// parallel.
     pub fn and(mut self, component: impl IntoComponent) -> Self {
@@ -36,7 +51,7 @@ impl Stage {
     /// the target group (and drives the load balancer's connection draining) out
     /// of band, so the app just has to stay up long enough that already-routed /
     /// in-flight requests land on a live listener. After the delay, the stage
-    /// drains normally (graceful cancel, then the force-timeout backstop).
+    /// drains normally (graceful cancel, then the abort after its grace).
     ///
     /// ```rust,no_run
     /// # use notmad::{Component, Mad, stage};
@@ -59,10 +74,105 @@ impl Stage {
     /// resolves, then drains. Use [`DrainAfter`] for a fixed delay (see
     /// [`Stage::drain_after`]), or any async task — poll target health, wait for
     /// an in-flight counter to hit zero, block on a channel. The gate runs even
-    /// if the stage's components have already returned. It must be
-    /// self-bounding; the force-timeout only applies once draining has begun.
+    /// if the stage's components have already returned. It is unbounded unless
+    /// you bound it with [`Stage::pre_stop_timeout`] or
+    /// [`Mad::shutdown_deadline`](crate::Mad::shutdown_deadline); the stage's
+    /// grace only starts once draining has begun.
     pub fn pre_stop(mut self, pre_stop: impl PreStop) -> Self {
         self.pre_stop = Some(Box::new(pre_stop));
+        self
+    }
+
+    /// This stage's graceful window: how long its components get, after their
+    /// token is cancelled, before notmad aborts the ones still running.
+    ///
+    /// Overrides [`Mad::cancellation`](crate::Mad::cancellation) for this stage
+    /// only; stages that do not call it inherit that value (100 ms by default).
+    /// `None` waits for the stage's components however long they take, which
+    /// only [`Mad::shutdown_deadline`](crate::Mad::shutdown_deadline) can cut
+    /// short.
+    ///
+    /// An aborted component is dropped at its next `.await`, so its drop guards
+    /// run. A component that blocks its thread cannot be aborted: after 100 ms
+    /// it is logged as abandoned and shutdown moves on without it. Neither is an
+    /// error from [`Mad::run`](crate::Mad::run); a `warn!` names them.
+    ///
+    /// ```rust
+    /// # use notmad::{Component, Mad, MadError, stage};
+    /// # use std::time::Duration;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # struct Hangs;
+    /// # impl Component for Hangs {
+    /// #     async fn run(&self, _: CancellationToken) -> Result<(), MadError> {
+    /// #         std::future::pending().await
+    /// #     }
+    /// # }
+    /// # let (http, flusher) = (Hangs, Hangs);
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
+    /// #     .build().unwrap().block_on(async {
+    /// # let stop = CancellationToken::new();
+    /// # stop.cancel();
+    /// let started = tokio::time::Instant::now();
+    /// Mad::builder()
+    /// #   .signals(false).shutdown_on(stop)
+    ///     .cancellation(Some(Duration::from_secs(5)))
+    ///     // Ingress gets the global 5 s; the buffer flush gets 30 s.
+    ///     .add(http)
+    ///     .add(stage(flusher).cancellation(Some(Duration::from_secs(30))))
+    ///     .run()
+    ///     .await?;
+    ///
+    /// // Both components ignored their token, so each stage used its full grace.
+    /// assert_eq!(started.elapsed(), Duration::from_secs(35));
+    /// # Ok::<_, MadError>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn cancellation(mut self, grace: Option<Duration>) -> Self {
+        self.grace = Some(grace);
+        self
+    }
+
+    /// Bound this stage's pre-stop gate: once `timeout` has passed, the gate's
+    /// future is dropped (that is its only cancel) and the stage starts
+    /// draining with its full grace. Without it a gate is unbounded.
+    ///
+    /// Has no effect on a stage without a gate. A timed-out gate is logged with
+    /// `warn!`; it is not an error from [`Mad::run`](crate::Mad::run).
+    ///
+    /// ```rust
+    /// # use notmad::{Component, Mad, MadError, stage};
+    /// # use std::time::Duration;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # struct Http;
+    /// # impl Component for Http {
+    /// #     async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
+    /// #         cancel.cancelled().await;
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true)
+    /// #     .build().unwrap().block_on(async {
+    /// # let stop = CancellationToken::new();
+    /// # stop.cancel();
+    /// let started = tokio::time::Instant::now();
+    /// Mad::builder()
+    /// #   .signals(false).shutdown_on(stop)
+    ///     .add(
+    ///         stage(Http)
+    ///             // A gate that waits on something that never finishes...
+    ///             .pre_stop(|| std::future::pending::<()>())
+    ///             // ...is dropped after 20 s, and the stage drains.
+    ///             .pre_stop_timeout(Duration::from_secs(20)),
+    ///     )
+    ///     .run()
+    ///     .await?;
+    ///
+    /// assert_eq!(started.elapsed(), Duration::from_secs(20));
+    /// # Ok::<_, MadError>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn pre_stop_timeout(mut self, timeout: Duration) -> Self {
+        self.pre_stop_timeout = Some(timeout);
         self
     }
 }
@@ -84,9 +194,11 @@ impl Stage {
 /// gate that panics is reported as an error from [`Mad::run`](crate::Mad::run),
 /// and its stage still drains.
 ///
-/// The gate must be **self-bounding** (resolve in finite time): the force-timeout
-/// configured via [`Mad::cancellation`](crate::Mad::cancellation) only kicks in *after* draining begins, so
-/// a gate that never resolves stalls shutdown.
+/// A gate is unbounded by default: the stage's grace only starts *after*
+/// draining begins, so a gate that never resolves stalls shutdown. Bound it with
+/// [`Stage::pre_stop_timeout`], or bound the whole shutdown with
+/// [`Mad::shutdown_deadline`](crate::Mad::shutdown_deadline). Either way the
+/// gate's future is dropped at the limit; it gets no other cancel signal.
 pub trait PreStop: Send + Sync + 'static {
     /// Keep the stage serving until this future resolves, then drain.
     fn wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
@@ -133,10 +245,7 @@ where
 /// Mad::builder().add(stage(http).and(grpc));
 /// ```
 pub fn stage(component: impl IntoComponent) -> Stage {
-    Stage {
-        components: vec![component.into_component()],
-        pre_stop: None,
-    }
+    Stage::of(component)
 }
 
 /// Anything [`Mad::add`](crate::Mad::add) accepts: a single component (a one-member stage), or a
@@ -151,10 +260,7 @@ pub trait IntoStage {
 
 impl<T: IntoComponent> IntoStage for T {
     fn into_stage(self) -> Stage {
-        Stage {
-            components: vec![self.into_component()],
-            pre_stop: None,
-        }
+        Stage::of(self)
     }
 }
 

@@ -2,221 +2,18 @@
 //! paused time with exact durations, so a change to the shutdown driver shows
 //! up as a changed number rather than as a flaky timeout.
 //!
-//! Some of them pin behaviour that is known to be wrong (a forced component is
-//! detached and reported as success). Those say so; they exist so the behaviour
-//! changes only in a commit that means to change it. Tests that such a commit
-//! flipped name it.
+//! Some of them pin behaviour that is known to be wrong. Those say so; they
+//! exist so the behaviour changes only in a commit that means to change it.
+//! Tests that such a commit flipped name it.
 
-use std::sync::{Arc, Mutex, mpsc::RecvTimeoutError};
-use std::time::Duration;
+mod support;
+
+use std::sync::{Arc, Mutex};
 
 use notmad::{Component, ComponentInfo, Mad, MadError, stage};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-const fn secs(s: u64) -> Duration {
-    Duration::from_secs(s)
-}
-
-const fn millis(ms: u64) -> Duration {
-    Duration::from_millis(ms)
-}
-
-#[derive(Clone)]
-struct Clock {
-    t0: Instant,
-    log: Arc<Mutex<Vec<(Duration, String)>>>,
-}
-
-impl Clock {
-    fn new() -> Self {
-        Self {
-            t0: Instant::now(),
-            log: Arc::default(),
-        }
-    }
-
-    fn now(&self) -> Duration {
-        Instant::now() - self.t0
-    }
-
-    fn mark(&self, event: impl Into<String>) {
-        let now = self.now();
-        self.log.lock().unwrap().push((now, event.into()));
-    }
-
-    fn events(&self) -> Vec<(Duration, String)> {
-        self.log.lock().unwrap().clone()
-    }
-
-    fn names(&self) -> Vec<String> {
-        self.events().into_iter().map(|(_, e)| e).collect()
-    }
-
-    fn at(&self, event: &str) -> Duration {
-        self.events()
-            .into_iter()
-            .find(|(_, e)| e == event)
-            .map(|(t, _)| t)
-            .unwrap_or_else(|| panic!("no {event:?} in {:?}", self.events()))
-    }
-
-    fn saw(&self, event: &str) -> bool {
-        self.events().iter().any(|(_, e)| e == event)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Behaviour {
-    DrainsIn(Duration),
-    Hangs,
-    ExitsAfter(Duration),
-    FailsAfter(Duration),
-    FailsDrainingIn(Duration),
-    PanicsAfter(Duration),
-}
-
-struct Probe {
-    name: &'static str,
-    clock: Clock,
-    behaviour: Behaviour,
-    fail_setup: bool,
-    fail_close: bool,
-}
-
-fn probe(name: &'static str, clock: &Clock, behaviour: Behaviour) -> Probe {
-    Probe {
-        name,
-        clock: clock.clone(),
-        behaviour,
-        fail_setup: false,
-        fail_close: false,
-    }
-}
-
-impl Probe {
-    fn failing_setup(mut self) -> Self {
-        self.fail_setup = true;
-        self
-    }
-
-    fn failing_close(mut self) -> Self {
-        self.fail_close = true;
-        self
-    }
-
-    fn ev(&self, what: &str) -> String {
-        format!("{} {what}", self.name)
-    }
-
-    async fn cancelled(&self, cancel: &CancellationToken) {
-        cancel.cancelled().await;
-        self.clock.mark(self.ev("cancelled"));
-    }
-}
-
-impl Component for Probe {
-    fn info(&self) -> ComponentInfo {
-        self.name.into()
-    }
-
-    async fn setup(&self) -> Result<(), MadError> {
-        self.clock.mark(self.ev("setup"));
-        if self.fail_setup {
-            return Err(anyhow::anyhow!("{} setup failed", self.name).into());
-        }
-        Ok(())
-    }
-
-    async fn run(&self, cancel: CancellationToken) -> Result<(), MadError> {
-        self.clock.mark(self.ev("started"));
-        match self.behaviour {
-            Behaviour::DrainsIn(d) => {
-                self.cancelled(&cancel).await;
-                tokio::time::sleep(d).await;
-                self.clock.mark(self.ev("stopped"));
-                Ok(())
-            }
-            Behaviour::Hangs => {
-                self.cancelled(&cancel).await;
-                std::future::pending().await
-            }
-            Behaviour::ExitsAfter(d) => {
-                tokio::time::sleep(d).await;
-                self.clock.mark(self.ev("stopped"));
-                Ok(())
-            }
-            Behaviour::FailsAfter(d) => {
-                tokio::time::sleep(d).await;
-                self.clock.mark(self.ev("stopped"));
-                Err(anyhow::anyhow!("{} failed", self.name).into())
-            }
-            Behaviour::FailsDrainingIn(d) => {
-                self.cancelled(&cancel).await;
-                tokio::time::sleep(d).await;
-                self.clock.mark(self.ev("stopped"));
-                Err(anyhow::anyhow!("{} failed draining", self.name).into())
-            }
-            Behaviour::PanicsAfter(d) => {
-                tokio::time::sleep(d).await;
-                panic!("{} panicked on purpose", self.name);
-            }
-        }
-    }
-
-    async fn close(&self) -> Result<(), MadError> {
-        self.clock.mark(self.ev("closed"));
-        if self.fail_close {
-            return Err(anyhow::anyhow!("{} close failed", self.name).into());
-        }
-        Ok(())
-    }
-}
-
-trait RunBounded {
-    async fn run_bounded(&mut self) -> Result<(), MadError>;
-}
-
-// A shutdown that waits forever would otherwise hang the test binary; on the
-// paused clock the bound is reached at once, so the test fails instead. A busy
-// loop never lets the paused clock advance, so a wall-clock watchdog aborts the
-// binary for that case.
-impl RunBounded for Mad {
-    async fn run_bounded(&mut self) -> Result<(), MadError> {
-        let (_finished, watchdog) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            if watchdog.recv_timeout(secs(60)) == Err(RecvTimeoutError::Timeout) {
-                eprintln!("run() spun for 60 s of wall time without letting paused time advance");
-                std::process::abort();
-            }
-        });
-        tokio::time::timeout(secs(24 * 3600), self.run())
-            .await
-            .expect("run() did not return within a day of paused time")
-    }
-}
-
-fn mad_triggered_at_start() -> Mad {
-    let token = CancellationToken::new();
-    token.cancel();
-    let mut mad = Mad::builder();
-    mad.signals(false).shutdown_on(token);
-    mad
-}
-
-fn mad_triggered_at(at: Duration) -> Mad {
-    let mut mad = Mad::builder();
-    mad.signals(false)
-        .shutdown_on_future(tokio::time::sleep(at));
-    mad
-}
-
-fn aggregated(err: MadError) -> Vec<String> {
-    match err {
-        MadError::AggregateError(agg) => agg.take_errors().iter().map(|e| e.to_string()).collect(),
-        other => panic!("expected AggregateError, got {other:?}"),
-    }
-}
+use support::*;
 
 #[tokio::test(start_paused = true)]
 async fn stages_cancel_in_declaration_order_at_exact_times() {
@@ -325,12 +122,19 @@ async fn n_hung_stages_take_n_times_grace() {
     assert_eq!(clock.now(), secs(80));
 }
 
-// Known-wrong 0.14 behaviour: force detaches the task instead of stopping it.
+// Flipped by "feat(shutdown): bound each stage with its own grace, gate
+// timeout and a total deadline". 0.14 detached the forced task: run() returned
+// Ok while it kept running. An abort is still not an error.
+// The warning naming it is checked in stage_timeouts.rs: a capturing
+// subscriber here would turn on the debug topology log, which calls the
+// panicking info() of a_panicking_info_is_reported_as_a_component_panic.
 #[tokio::test(start_paused = true)]
-async fn forced_component_reports_ok_and_keeps_running() {
+async fn forced_component_is_aborted() {
+    let clock = Clock::new();
     let ticks = Arc::new(Mutex::new(0u32));
     let t = ticks.clone();
     let res = mad_triggered_at_start()
+        .add(probe("hung", &clock, Behaviour::Hangs))
         .add_fn(move |_ignored| {
             let t = t.clone();
             async move {
@@ -343,12 +147,14 @@ async fn forced_component_reports_ok_and_keeps_running() {
         .run_bounded()
         .await;
 
-    assert!(res.is_ok(), "a forced stop is not an error: {res:?}");
+    assert!(res.is_ok(), "an abort is not an error: {res:?}");
+    assert_eq!(clock.at("hung dropped"), millis(100));
     let at_return = *ticks.lock().unwrap();
     tokio::time::sleep(secs(1)).await;
-    assert!(
-        *ticks.lock().unwrap() > at_return,
-        "the forced task is still running after run() returned"
+    assert_eq!(
+        *ticks.lock().unwrap(),
+        at_return,
+        "the aborted task stopped"
     );
 }
 
@@ -917,8 +723,11 @@ notmad shutdown topology — 0 stage(s)
   (no components)
 ";
 
+// Flipped by "feat(shutdown): bound each stage with its own grace, gate
+// timeout and a total deadline". In 0.14 the component started anyway, as a
+// detached task nobody owned.
 #[tokio::test(start_paused = true)]
-async fn dropping_run_before_components_are_polled_still_starts_them() {
+async fn dropping_run_before_components_are_polled_never_starts_them() {
     let clock = Clock::new();
     let mut mad = Mad::builder();
     mad.signals(false)
@@ -930,29 +739,37 @@ async fn dropping_run_before_components_are_polled_still_starts_them() {
     }
     tokio::time::sleep(secs(1)).await;
 
-    assert!(clock.saw("a started"), "{:?}", clock.names());
+    assert!(!clock.saw("a started"), "{:?}", clock.names());
 }
 
+// Flipped by "feat(shutdown): bound each stage with its own grace, gate
+// timeout and a total deadline". In 0.14 the components ran on, detached.
 #[tokio::test(start_paused = true)]
-async fn dropping_run_leaves_components_running() {
+async fn dropping_run_future_aborts_all_components() {
+    let clock = Clock::new();
     let ticks = Arc::new(Mutex::new(0u32));
     let t = ticks.clone();
     let mut mad = Mad::builder();
-    mad.signals(false).add_fn(move |_cancel| {
-        let t = t.clone();
-        async move {
-            loop {
-                tokio::time::sleep(millis(10)).await;
-                *t.lock().unwrap() += 1;
+    mad.signals(false)
+        .add(probe("a", &clock, Behaviour::Hangs))
+        .add(probe("b", &clock, Behaviour::Hangs))
+        .add_fn(move |_cancel| {
+            let t = t.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(millis(10)).await;
+                    *t.lock().unwrap() += 1;
+                }
             }
-        }
-    });
+        });
     let res = tokio::time::timeout(secs(1), mad.run()).await;
     assert!(res.is_err(), "run() returned without a trigger");
 
     let at_drop = *ticks.lock().unwrap();
     tokio::time::sleep(secs(1)).await;
-    assert!(*ticks.lock().unwrap() > at_drop);
+    assert_eq!(*ticks.lock().unwrap(), at_drop);
+    assert_eq!(clock.at("a dropped"), secs(1));
+    assert_eq!(clock.at("b dropped"), secs(1));
 }
 
 // Not 0.14 behaviour: there the panicking wrapper was never recorded, so run()

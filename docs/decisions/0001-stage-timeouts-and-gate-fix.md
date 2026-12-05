@@ -1,7 +1,7 @@
 # Decision: bound each shutdown stage, and always run its pre-stop gate
 
 Status: proposed, 2026-12-05. Not accepted until the maintainer decides the open questions Q1–Q10 at the end of this record.
-Applies from notmad 0.14.1 (gate fix) and 0.15.0 (timeouts). The first step, the no-behaviour-change refactor of the shutdown driver, lands with this record.
+Applies from notmad 0.14.1 (gate fix) and 0.15.0 (timeouts). The first step, the no-behaviour-change refactor of the shutdown driver, landed with this record; the reference for the shipped behaviour is [`docs/shutdown.md`](../shutdown.md).
 The repository had no decision-record format of its own, so this uses context / decision / consequences / alternatives. `lib.rs:N` references are to `crates/mad/src/lib.rs` at 0.14.0 (`264ce37`), before the driver moved to `src/runtime/`.
 Evidence: the characterization tests in `crates/mad/tests/characterization.rs` pin the 0.14.0 behaviour described under Context, on paused time with exact durations.
 
@@ -59,6 +59,16 @@ notmad 0.12–0.14 added ordered stages and per-stage pre-stop gates, but shutdo
 - **A public shutdown report in 0.15.** Deferred to an optional PR (d): it would be most of 0.15's new public surface, nobody has asked for it, and `warn!` lines already name what was abandoned.
 - **Spawn each gate as a task.** Rejected: `PreStop::wait(&self)` borrows, so spawning would need `Arc<dyn PreStop>`. Inline `catch_unwind` contains panics the same way.
 - **`shutdown_deadline` returning by `D + ABORT_SETTLE`.** Rejected: consumers budget against SIGKILL deadlines and should not have to subtract a hidden 100 ms.
+
+## Where the build differs from the design (0.15)
+
+Recorded when the timeouts landed (`feat(shutdown): bound each stage with its own grace, gate timeout and a total deadline`):
+
+- **`TopologyStage::grace` is the stage's *effective* grace** (its own override, else `Mad::cancellation`; `None` waits forever), not "`None` unless overridden". `Stage::cancellation(None)` is an override too, so "unset" and "wait forever" both needed a value; a nested `Option` in a public field was rejected in review. A private flag records whether the stage overrides, and only then do the JSON (`"grace_ms"`, `null` for forever) and the diagram (`[grace 5s]`, `[grace unbounded]`) show it.
+- **`hard` is a timer, not a token.** Every wait in the driver races `sleep_until(T0 + D − ABORT_SETTLE)` directly. That is the same guarantee without a task to cancel a token. `life` is a token, as designed: it is what a dropped `run()` cancels.
+- **`run()` returns *by* T0 + D, and often before it.** The settle wait after `hard` ends as soon as every aborted component has unwound, as a stage's abort does. A run where everything unwinds returns at T0 + D − 100 ms; only a component that cannot be aborted holds it to exactly T0 + D. The test plan's "returns at exactly 30 s" is therefore asserted as 29.9 s on the paused clock, and as ≤ D in the random-configuration test.
+- **Close is also skipped when the run phase ends in the instant `hard` fires**, since no settle time is left for it.
+- **The abort warning for a stage and the abandoned test are one test.** A blocked thread needs a real-time runtime, so the warning naming an abandoned component is checked in the one `multi_thread` test; the paused-time tests check the aborted names.
 
 ## Open questions (decisions for the maintainer)
 

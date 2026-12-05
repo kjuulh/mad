@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Per-stage shutdown limits, all optional, with defaults that keep 0.14's timing:
+  - `Stage::cancellation(Option<Duration>)`: the stage's own grace. A stage
+    without it inherits `Mad::cancellation`, as before; `None` waits forever.
+  - `Stage::pre_stop_timeout(Duration)`: drops the stage's pre-stop gate after
+    this long, then the stage drains with its full grace. Gates stay unbounded
+    without it.
+  - `Mad::shutdown_deadline(Duration)`: `run()` returns at most this long after
+    shutdown is triggered, across every stage and `close()` (a gate or `close()`
+    that blocks its thread without yielding can still overrun it). When it is reached,
+    the current gate is dropped, later gates are skipped, every component still
+    running is aborted, and `close()` is skipped. The 100 ms notmad waits for
+    aborted components to unwind is inside the deadline, not added to it.
+- `TopologyStage::grace` (the stage's effective grace: its own, or
+  `Mad::cancellation`; `None` waits forever) and `TopologyStage::pre_stop_timeout`.
+  The topology's JSON (`grace_ms`, `pre_stop_timeout_ms`) and diagram
+  (`[grace 5s]`, `[gate ≤ 30s]`) show them only for stages that set them, so the
+  output for an existing configuration is byte-identical.
+- `warn!` lines that name the components aborted or abandoned at a grace or the
+  deadline, gates that timed out or were skipped, and components whose `close()`
+  the deadline skipped. See `docs/shutdown.md`.
+
 ### Fixed
 - A stage's pre-stop gate now always runs once shutdown reaches the stage. Before, it
   was skipped when every component of the stage had already returned, and abandoned
@@ -19,6 +41,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   swallow the panic and return `Ok`.
 
 ### Changed
+- **A component still running when its stage's grace runs out is aborted, not
+  detached.** It is dropped at its next `.await`, so its drop guards run, and the
+  next stage starts only once it has unwound (or after 100 ms, if it blocks its
+  thread and cannot be aborted; it is then logged as abandoned). Before, it kept
+  running through later stages' drains, `close()` and past `run()`, reported as
+  a success. This ends the "keeps running detached" behaviour that forest #405
+  accepted. An abort is still not an error from `run()`.
+- **Dropping the `run()` future stops the components**: their tokens are
+  cancelled and their tasks aborted. Before, they kept running, unowned. A
+  nested `Mad` run inside a component now stops when that component is aborted.
+- The trigger watchers stop when `run()` returns, so a `shutdown_on_future`
+  future that has not resolved by then is dropped instead of polled forever.
+- `Topology` and `TopologyStage` are `#[non_exhaustive]`. Building them with a
+  struct literal no longer compiles; reading their fields is unaffected.
 - Shutdown can take longer: a gate on a stage whose components have already returned,
   or return while it waits, now runs for its full configured length, including after a
   component crash (e.g. an ingress stage's `drain_after` window after its server
@@ -33,6 +69,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Internal: the shutdown driver was restructured into a supervisor with
   per-stage phases. It changes no behaviour beyond the entries above;
   characterization tests pin the 0.14.0 behaviour.
+
+### Migration
+- A component that relied on running past its stage's grace (finishing a write
+  after being "forced") is now dropped at its next `.await`. Give its stage a
+  grace long enough for the work: `stage(c).cancellation(Some(..))`.
+- If you computed a shutdown budget by hand (`gate + stages × grace`), set
+  `Mad::shutdown_deadline` below your kill deadline instead, and give each stage
+  only the grace it needs.
+- Code that builds a `Topology` or `TopologyStage` with a struct literal must
+  get it from `Mad::topology()` instead.
+- Tests that compare `Topology` output exactly change only once a stage calls
+  `Stage::cancellation` or `Stage::pre_stop_timeout`.
 
 ## [0.14.0] - 2026-07-07
 
