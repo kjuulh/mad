@@ -476,7 +476,7 @@ impl Mad {
             .flat_map(|s| s.components.iter().cloned())
             .collect();
 
-        let (run_result, closing, budget) =
+        let (run_result, closing, budget, stoppable) =
             match setup_components(&components, &trigger, self.shutdown_deadline).await {
                 Startup::Ready => {
                     tracing::debug!("running components");
@@ -486,16 +486,23 @@ impl Mad {
                     };
                     let Shutdown { result, close } =
                         runtime::run(&self.stages, limits, &trigger).await;
-                    (result, &components[..], close)
+                    (result, &components[..], close, false)
                 }
                 Startup::Stopped {
                     result,
                     set_up,
                     close,
-                } => (result, &components[..set_up], close),
+                    stoppable,
+                } => (result, &components[..set_up], close, stoppable),
             };
+        let watchers = if stoppable {
+            Some(watchers)
+        } else {
+            drop(watchers);
+            None
+        };
+        let close_result = close_components(closing, budget, stoppable.then_some(&trigger)).await;
         drop(watchers);
-        let close_result = close_components(closing, budget).await;
 
         tracing::info!("mad is closed down");
         match (run_result, close_result) {
@@ -515,6 +522,9 @@ enum Startup {
         result: Result<(), MadError>,
         set_up: usize,
         close: CloseBudget,
+        /// No trigger has fired yet and nothing bounds the close, so a
+        /// trigger during it is the first request to stop and ends it.
+        stoppable: bool,
     },
 }
 
@@ -561,6 +571,7 @@ fn interrupted(set_up: usize, deadline: Option<Duration>) -> Startup {
 /// counts from here.
 fn stopped(result: Result<(), MadError>, set_up: usize, deadline: Option<Duration>) -> Startup {
     Startup::Stopped {
+        stoppable: result.is_err() && deadline.is_none(),
         result,
         set_up,
         close: Deadline::starting_now(deadline).close_budget(),
@@ -570,6 +581,7 @@ fn stopped(result: Result<(), MadError>, set_up: usize, deadline: Option<Duratio
 async fn close_components(
     components: &[SharedComponent],
     budget: CloseBudget,
+    stop: Option<&CancellationToken>,
 ) -> Result<(), MadError> {
     tracing::debug!("closing components");
 
@@ -594,18 +606,35 @@ async fn close_components(
     let mut errors = Vec::new();
     for (index, comp) in components.iter().enumerate() {
         tracing::trace!(component = %comp.info(), "mad closing");
-        let closed = match until {
-            Some(at) => match tokio::time::timeout_at(at, comp.close()).await {
-                Ok(closed) => closed,
-                Err(_) => {
-                    tracing::warn!(
-                        not_closed = ?not_closed(index),
-                        "shutdown deadline reached during close(); the rest are not closed"
-                    );
-                    break;
-                }
-            },
-            None => comp.close().await,
+        let close = async {
+            match until {
+                Some(at) => tokio::time::timeout_at(at, comp.close()).await.ok(),
+                None => Some(comp.close().await),
+            }
+        };
+        let stopped = async {
+            match stop {
+                Some(trigger) => trigger.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let closed = tokio::select! {
+            biased;
+            () = stopped => {
+                tracing::warn!(
+                    not_closed = ?not_closed(index),
+                    "shutdown requested during close() after a setup failure; the rest are not closed"
+                );
+                break;
+            }
+            closed = close => closed,
+        };
+        let Some(closed) = closed else {
+            tracing::warn!(
+                not_closed = ?not_closed(index),
+                "shutdown deadline reached during close(); the rest are not closed"
+            );
+            break;
         };
         match closed {
             Ok(()) | Err(MadError::CloseNotDefined) => {}

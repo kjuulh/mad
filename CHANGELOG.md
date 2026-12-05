@@ -39,7 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the first `setup()`; when one fires, the `setup()` in progress is
   dropped, no component runs, the components already set up are closed, and
   `run()` returns `Ok`. `shutdown_deadline` counts from the trigger, or from a
-  setup failure, and bounds those `close()` calls.
+  setup failure, and bounds those `close()` calls. Without a deadline, a
+  trigger during the `close()` calls after a setup failure stops them, so
+  SIGTERM is never swallowed by a hung `close()` there.
 - Failing to register the SIGTERM/Ctrl-C handlers is an error from `run()`.
   Before, a SIGTERM registration failure panicked inside the watcher task
   (signals then went unhandled), and a Ctrl-C registration failure shut the

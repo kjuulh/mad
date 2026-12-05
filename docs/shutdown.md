@@ -15,7 +15,7 @@ No component runs unless every `setup()` succeeds and no trigger has fired by th
 | A `setup()` returns an error (T0) | Setup stops. `close()` runs on the components whose `setup()` finished, in declaration order. The failing component is not closed. | The setup error; with any `close()` errors, all of them in an `AggregateError`, setup error first |
 | A trigger fires (T0) | The `setup()` in progress is dropped at its next `.await`; that component is not closed. `close()` runs on the components whose `setup()` finished, in declaration order. | `Ok`, or the `close()` errors |
 
-Either way a deadline counts from T0 and bounds those `close()` calls as in a normal shutdown; without one they are unbounded.
+Either way a deadline counts from T0 and bounds those `close()` calls as in a normal shutdown. Without one they are unbounded, except that after a setup failure a trigger during the `close()` calls stops them: the one in progress is dropped and the rest are skipped (`shutdown requested during close() after a setup failure; the rest are not closed`).
 
 A `shutdown_on` token cancelled before `run()` is a trigger during setup: no `setup()` runs and `run()` returns `Ok` at once.
 
@@ -81,7 +81,7 @@ Dropping the `run()` future (for example a parent `Mad` aborting the component t
 - Without a deadline, a `None` grace or a gate without a timeout can wait forever.
 - `setup()` has no time limit of its own; only a trigger ends it. A `setup()` that blocks its thread without yielding cannot be dropped, so SIGTERM waits for it (before 0.15 the signal killed the process at once).
 - A trigger during setup returns `Ok`, the same as a clean run; nothing distinguishes the two.
-- A signal during `close()` is not a second trigger. Once notmad's handlers are installed the signal no longer kills the process, so without a deadline a hung `close()` holds `run()` until the process is killed.
+- A signal during the `close()` calls after a normal run, or after a trigger stopped startup, is a second request to stop and is ignored. Once notmad's handlers are installed the signal no longer kills the process, so without a deadline a hung `close()` holds `run()` until the process is killed.
 - An abandoned component keeps running until the process exits. Without a deadline, `close()` is still called on it after the last stage, while its `run()` may still be executing.
 - Gates and `close()` run on `run()`'s own task. One that blocks its thread without yielding stalls `run()` itself, and no limit can cut it short, the deadline included.
 - A component aborted before it was first polled is named `unknown` in the warnings, because its name is read when it starts. With a deadline of zero there is no settle time at all, so aborted components are reported as abandoned even if they would have unwound.

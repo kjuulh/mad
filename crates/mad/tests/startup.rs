@@ -84,7 +84,7 @@ async fn the_deadline_counts_from_a_setup_failure_and_bounds_close() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn close_after_a_setup_failure_is_unbounded_without_a_deadline() {
+async fn close_after_a_setup_failure_is_unbounded_without_a_deadline_or_trigger() {
     let clock = Clock::new();
     let res = Mad::builder()
         .signals(false)
@@ -101,6 +101,49 @@ async fn close_after_a_setup_failure_is_unbounded_without_a_deadline() {
     assert_eq!(clock.at("a closed"), secs(1001));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_trigger_during_close_after_a_setup_failure_stops_it_without_a_deadline() {
+    let clock = Clock::new();
+    let res = mad_triggered_at(secs(5))
+        .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))).failing_close())
+        .add(probe("b", &clock, Behaviour::DrainsIn(secs(0))).closing_in(secs(1000)))
+        .add(
+            probe("c", &clock, Behaviour::DrainsIn(secs(0)))
+                .setting_up_in(secs(1))
+                .failing_setup(),
+        )
+        .run_bounded()
+        .await;
+
+    assert_eq!(clock.now(), secs(5));
+    assert!(clock.saw("a closed"));
+    assert!(!clock.saw("b closed"));
+    assert_eq!(
+        aggregated(res.unwrap_err()),
+        vec!["c setup failed", "a close failed"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_a_deadline_a_trigger_does_not_shorten_close_after_a_setup_failure() {
+    let clock = Clock::new();
+    let res = mad_triggered_at(secs(5))
+        .shutdown_deadline(secs(20))
+        .add(probe("a", &clock, Behaviour::DrainsIn(secs(0))).closing_in(secs(10)))
+        .add(
+            probe("b", &clock, Behaviour::DrainsIn(secs(0)))
+                .setting_up_in(secs(1))
+                .failing_setup(),
+        )
+        .run_bounded()
+        .await;
+
+    assert!(res.is_err());
+    assert_eq!(clock.at("a closed"), secs(11));
+}
+
+// The trigger fired before the close began, so without a deadline nothing is
+// closed: it is a request to stop that arrived first.
 #[tokio::test(start_paused = true)]
 async fn a_setup_failing_in_the_tick_a_trigger_fires_returns_the_setup_error() {
     let clock = Clock::new();
@@ -121,7 +164,7 @@ async fn a_setup_failing_in_the_tick_a_trigger_fires_returns_the_setup_error() {
         MadError::Inner(e) => assert_eq!(e.to_string(), "b setup failed"),
         other => panic!("expected the setup error itself, got {other:?}"),
     }
-    assert_eq!(clock.names(), vec!["a setup", "b setup", "a closed"]);
+    assert_eq!(clock.names(), vec!["a setup", "b setup"]);
 }
 
 #[tokio::test(start_paused = true)]
